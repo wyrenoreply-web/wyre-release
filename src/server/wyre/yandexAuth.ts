@@ -12,6 +12,9 @@ const STATE_COOKIE = 'wyre_yandex_state';
 const STATE_TTL_MS = 10 * 60 * 1000;
 
 function callbackUrl() {
+  // In development the design runs behind a Vite proxy on another origin, so
+  // the OAuth callback must point at the design origin, not at SITE_URL.
+  if (env.YANDEX_REDIRECT_URI) return env.YANDEX_REDIRECT_URI;
   return `${env.SITE_URL.replace(/\/$/, '')}/auth/yandex/callback`;
 }
 
@@ -68,7 +71,7 @@ async function fetchYandexUser(accessToken: string) {
 export function registerYandexAuthRoutes(app: Express) {
   app.get('/auth/yandex', (_req, res) => {
     if (!env.YANDEX_CLIENT_ID || !env.YANDEX_CLIENT_SECRET) {
-      res.status(503).send('Вход через Yandex ID пока не настроен в .env сервера.');
+      res.redirect(`/?authError=${encodeURIComponent('Вход через Yandex ID не настроен на сервере')}`);
       return;
     }
     const state = randomBytes(24).toString('base64url');
@@ -95,7 +98,7 @@ export function registerYandexAuthRoutes(app: Express) {
    */
   app.get('/auth/yandex/link', async (req: Request, res: Response) => {
     if (!env.YANDEX_CLIENT_ID || !env.YANDEX_CLIENT_SECRET) {
-      res.status(503).send('Вход через Yandex ID пока не настроен в .env сервера.');
+      res.redirect(`/?authError=${encodeURIComponent('Привязка Yandex ID не настроена на сервере')}`);
       return;
     }
     const { user, tokenHash } = await resolveUserFromCookie(req.headers.cookie);
@@ -134,6 +137,7 @@ export function registerYandexAuthRoutes(app: Express) {
     const cookieState = readCookie(req, STATE_COOKIE);
     res.clearCookie(STATE_COOKIE, { path: '/auth/yandex/callback' });
 
+    if (req.query.error === 'access_denied') return fail('Вы отменили вход через Yandex ID');
     if (!code) return fail('Yandex ID не вернул код авторизации');
     if (!sameState(state, cookieState)) return fail('Не удалось подтвердить запрос авторизации Yandex ID');
     try {

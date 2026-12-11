@@ -47,6 +47,8 @@ const schema = z.object({
   DISPOSABLE_EMAIL_DOMAINS: z.string().default(''),
   YANDEX_CLIENT_ID: z.string().default(''),
   YANDEX_CLIENT_SECRET: z.string().default(''),
+  // Exact callback registered in the Yandex OAuth app. Falls back to SITE_URL.
+  YANDEX_REDIRECT_URI: z.string().default(''),
   TURN_SERVER_URL: z.string().default(''),
   TURN_SERVER_USERNAME: z.string().default(''),
   TURN_SERVER_CREDENTIAL: z.string().default(''),

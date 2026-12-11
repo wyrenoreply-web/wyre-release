@@ -118,7 +118,11 @@ export async function authMiddleware(req: UserRequest, _res: Response, next: Nex
   }
 }
 
-export async function createSession(res: Response, userId: ObjectId, metadata: { userAgent?: string; ip?: string; device?: DeviceContext | null } = {}) {
+export async function createSession(
+  res: Response,
+  userId: ObjectId,
+  metadata: { userAgent?: string; ip?: string; device?: DeviceContext | null; trusted?: boolean } = {},
+) {
   assertDeviceAllowed(metadata.device);
   const rawToken = randomBytes(32).toString('base64url');
   const now = new Date();
@@ -128,6 +132,9 @@ export async function createSession(res: Response, userId: ObjectId, metadata: {
   const approvedSessionCount = approvalRequired
     ? await dbSessions.countDocuments({ userId, deviceApproved: true, expiresAt: { $gt: now } })
     : 0;
+  // A session created by an already authorized device (QR login) is fully
+  // confirmed: the trusted device itself is the second factor.
+  const trusted = Boolean(metadata.trusted);
   await dbSessions.insertOne({
     tokenHash: digest(rawToken),
     userId,
@@ -137,13 +144,13 @@ export async function createSession(res: Response, userId: ObjectId, metadata: {
     lastActiveAt: now,
     userAgent: metadata.userAgent?.slice(0, 500),
     ip: metadata.ip?.slice(0, 100),
-    totpVerified: false,
-    pinVerified: false,
-    webauthnAccountVerified: false,
-    webauthnAppVerified: false,
+    totpVerified: trusted,
+    pinVerified: trusted,
+    webauthnAccountVerified: trusted,
+    webauthnAppVerified: trusted,
     appLockEnabled: Boolean(settings?.webauthnAppEnabled),
-    deviceApproved: !approvalRequired || approvedSessionCount === 0,
-    additionalPasswordVerified: false,
+    deviceApproved: trusted ? true : (!approvalRequired || approvedSessionCount === 0),
+    additionalPasswordVerified: trusted,
     additionalPasswordAttempts: 0,
   });
   if (metadata.device) await associateDevice(metadata.device.id, userId);
@@ -173,7 +180,7 @@ export async function loginWithQrToken(rawToken: unknown, res: Response, metadat
   );
   if (!login) throw new ValidationError('QR-код недействителен или уже использован');
   dbQrLogins.changed();
-  await createSession(res, login.userId, metadata);
+  await createSession(res, login.userId, { ...metadata, trusted: true });
   return { ok: true };
 }
 

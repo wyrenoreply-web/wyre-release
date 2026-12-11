@@ -33,7 +33,7 @@ import {
   dbUserBlocks,
   type SettingsDocument,
 } from './db';
-import { findProfileByUserId, phoneSetupPending, requireUser, requireVerifiedProfile } from './profile';
+import { findProfileByUserId, initialsFrom, nameSchema, phoneSetupPending, requireUser, requireVerifiedProfile, usernameSchema } from './profile';
 import PDFDocument from 'pdfkit';
 
 export const defaultSettings = (userId: string): SettingsDocument => ({
@@ -73,6 +73,7 @@ function publicSettings(settings: SettingsDocument & { _id?: unknown }) {
     totpPendingSecretEncrypted: _totpPendingSecret,
     pinSalt: _pinSalt,
     pinHash: _pinHash,
+    additionalPasswordVerifier: _additionalPasswordVerifier,
     decoyUserId: _decoyUserId,
     decoySalt: _decoySalt,
     decoyHash: _decoyHash,
@@ -111,6 +112,17 @@ export const settingsQueries = {
   },
   totpStatus: async (_args: unknown, { user }: { user: UserInfo | null }) => { const profile = await requireVerifiedProfile(user); const settings = await dbSettings.findOne({ userId: profile.userId.toString() }); return { enabled: Boolean(settings?.totpEnabled) }; },
   pinStatus: async (_args: unknown, { user }: { user: UserInfo | null }) => { const profile = await requireVerifiedProfile(user); const settings = await dbSettings.findOne({ userId: profile.userId.toString() }); return { enabled: Boolean(settings?.pinEnabled) }; },
+  decoyProfile: async (_args: unknown, { user }: { user: UserInfo | null }) => {
+    const profile = await requireVerifiedProfile(user);
+    // The hidden profile must never be able to inspect or edit another decoy.
+    if (profile.isDecoy) return { enabled: false, name: '', username: '' };
+    const settings = await dbSettings.findOne({ userId: profile.userId.toString() });
+    if (!settings?.decoyEnabled || !settings.decoyUserId || !ObjectId.isValid(settings.decoyUserId)) {
+      return { enabled: false, name: '', username: '' };
+    }
+    const decoy = await dbProfiles.findOne({ userId: new ObjectId(settings.decoyUserId), isDecoy: true });
+    return { enabled: Boolean(decoy), name: decoy?.name ?? '', username: decoy?.username ?? '' };
+  },
   blockedUsers: async (_args: unknown, { user }: { user: UserInfo | null }) => {
     const profile = await requireVerifiedProfile(user); const userId = profile.userId.toString();
     const blocks = await dbUserBlocks.fetch({ blockerId: userId }, { sort: { createdAt: -1 } });
@@ -146,6 +158,7 @@ export async function processAutoDnd() {
 export const settingsMutations = {
   setDecoyCode: async (args: unknown, { user }: { user: UserInfo | null }) => {
     const profile = await requireVerifiedProfile(user);
+    if (profile.isDecoy) throw new ValidationError('Действие недоступно');
     const { code } = z.object({ code: pinSchema }).parse(args);
     const userId = profile.userId.toString();
     const settings = await dbSettings.findOne({ userId });
@@ -193,6 +206,7 @@ export const settingsMutations = {
   },
   disableDecoy: async (args: unknown, { user }: { user: UserInfo | null }) => {
     const profile = await requireVerifiedProfile(user);
+    if (profile.isDecoy) throw new ValidationError('Действие недоступно');
     const { code } = z.object({ code: pinSchema }).parse(args);
     const settings = await dbSettings.findOne({ userId: profile.userId.toString() });
     if (!settings?.decoyEnabled || !settings.decoySalt || !settings.decoyHash) return { enabled: false };
@@ -334,9 +348,58 @@ export const settingsMutations = {
     const result = await verifyTotp({ secret: decryptSecret(settings.totpSecretEncrypted), token: code }); if (!result.valid) throw new ValidationError('Неверный код приложения-аутентификатора');
     await dbSettings.updateOne({ userId }, { $set: { totpEnabled: false, totpSecretEncrypted: null, updatedAt: new Date() } }); return { enabled: false };
   },
-  createQrLogin: async (_args: unknown, { user }: { user: UserInfo | null }) => {
+  createQrLogin: async (_args: unknown, { user, sessionTokenHash }: { user: UserInfo | null; sessionTokenHash?: string }) => {
     const profile = await requireVerifiedProfile(user);
+    // The hidden profile is intentionally excluded from device-to-device login.
+    if (profile.isDecoy) throw new ValidationError('QR-вход недоступен для этого аккаунта');
+    if (!sessionTokenHash) throw new ValidationError('Сессия не найдена');
+    // Only a session that already passed every configured factor may authorize
+    // another device. QR itself never weakens the account.
+    const [settings, session] = await Promise.all([
+      dbSettings.findOne({ userId: profile.userId.toString() }),
+      dbSessions.findOne({ tokenHash: sessionTokenHash, userId: profile.userId, expiresAt: { $gt: new Date() } }),
+    ]);
+    if (!session) throw new ValidationError('Сессия не найдена');
+    const pendingFactor =
+      (settings?.totpEnabled && !session.totpVerified) ||
+      (settings?.pinEnabled && !session.pinVerified) ||
+      (settings?.additionalPasswordVerifier && !session.additionalPasswordVerified) ||
+      (settings?.webauthnAppEnabled && !session.webauthnAppVerified) ||
+      (settings?.webauthnAccountEnabled && !session.webauthnAccountVerified) ||
+      (settings?.newDeviceApprovalEnabled && session.deviceApproved === false);
+    if (pendingFactor) throw new ValidationError('Сначала завершите подтверждение входа на этом устройстве');
     return createQrLogin(profile.userId);
+  },
+  updateDecoyProfile: async (args: unknown, { user }: { user: UserInfo | null }) => {
+    const profile = await requireVerifiedProfile(user);
+    if (profile.isDecoy) throw new ValidationError('Действие недоступно');
+    const settings = await dbSettings.findOne({ userId: profile.userId.toString() });
+    if (!settings?.decoyEnabled || !settings.decoyUserId || !ObjectId.isValid(settings.decoyUserId)) {
+      throw new ValidationError('Скрытый профиль не настроен');
+    }
+    const decoy = await dbProfiles.findOne({ userId: new ObjectId(settings.decoyUserId), isDecoy: true });
+    if (!decoy) throw new ValidationError('Скрытый профиль недоступен');
+    const value = z.object({ name: nameSchema.optional(), username: usernameSchema.optional() }).parse(args);
+    const patch: Record<string, unknown> = { updatedAt: new Date() };
+    if (value.name) {
+      patch.name = value.name;
+      patch.initials = initialsFrom(value.name);
+    }
+    if (value.username) {
+      const usernameLower = value.username.toLowerCase();
+      if (usernameLower !== decoy.usernameLower) {
+        if (await dbProfiles.findOne({ usernameLower })) throw new ValidationError('Этот username уже занят');
+        patch.username = value.username;
+        patch.usernameLower = usernameLower;
+        patch.usernameHistory = [
+          ...(decoy.usernameHistory ?? []),
+          { username: decoy.username, changedAt: new Date() },
+        ].slice(-10);
+      }
+    }
+    await dbProfiles.updateOne({ _id: decoy._id }, { $set: patch });
+    const updated = await dbProfiles.requireOne({ _id: decoy._id });
+    return { enabled: true, name: updated.name, username: updated.username };
   },
   updateSettings: async (args: unknown, { user }: { user: UserInfo | null }) => {
     const profile = await requireVerifiedProfile(user); const userId = profile.userId.toString();

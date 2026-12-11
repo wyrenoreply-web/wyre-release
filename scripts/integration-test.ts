@@ -229,7 +229,8 @@ async function run() {
     const disposable = await json<{ error: { code: string } }>('/api/auth/send-code', { email: 'test@mailinator.com' });
     assert.equal(disposable.status, 400);
     const yandex = await fetch(`${baseUrl}/auth/yandex`, { redirect: 'manual' });
-    assert.equal(yandex.status, 503);
+    assert.equal(yandex.status, 302);
+    assert.match(yandex.headers.get('location') ?? '', /authError=/);
 
     const aliceEmail = 'alice@example.com';
     const bobEmail = 'bob@example.com';
@@ -1123,6 +1124,8 @@ async function run() {
     const decoyProfile = await mongoClient.db(dbName).collection('wyreProfiles').findOne({ username: decoySession.profile.username });
     assert.equal(decoyProfile?.isDecoy, true);
     assert.equal((await rpc<{ userId: string }[]>(bobCookie, 'query', 'wyre.searchPeople', { query: '' })).some((person) => person.userId === decoyProfile?.userId.toString()), false);
+    // The hidden profile must never be able to mint a QR login for another device.
+    assert.equal((await rpcError(decoyLogin.cookie, 'mutation', 'wyre.createQrLogin')).status, 400);
 
     const activeSessions = await rpc<{ id: string; current: boolean; device: string }[]>(aliceCookie, 'query', 'wyre.activeSessions');
     assert.ok(activeSessions.some((session) => session.current));
@@ -1205,7 +1208,7 @@ async function run() {
     // Yandex link/unlink stays authenticated and never leaks secrets.
     assert.equal((await rpc<{ yandexLinked: boolean; canUnlinkYandex: boolean }>(aliceCookie, 'query', 'wyre.accountAuthStatus')).yandexLinked, false);
     assert.equal((await rpc<{ linked: boolean }>(aliceCookie, 'mutation', 'wyre.unlinkYandex')).linked, false);
-    assert.equal((await fetch(`${baseUrl}/auth/yandex/link`, { redirect: 'manual' })).status, 503);
+    assert.equal((await fetch(`${baseUrl}/auth/yandex/link`, { redirect: 'manual' })).status, 302);
     await mongoClient.db(dbName).collection('wyreUsers').updateOne({ email: aliceEmail }, { $set: { yandexId: 'integration-yandex-id' } });
     assert.equal((await rpc<{ yandexLinked: boolean; canUnlinkYandex: boolean }>(aliceCookie, 'query', 'wyre.accountAuthStatus')).yandexLinked, true);
     assert.equal((await rpcError('', 'mutation', 'wyre.unlinkYandex')).status, 401);
@@ -1284,7 +1287,24 @@ async function run() {
       .map((value) => value.split(';')[0])
       .find((value) => value.startsWith('wyre_session='));
     assert.ok(qrCookie);
-    assert.equal((await rpc<{ authenticated: boolean }>(qrCookie, 'query', 'wyre.session')).authenticated, true);
+    const qrSession = await rpc<{
+      authenticated: boolean;
+      needsTotp: boolean;
+      needsPin: boolean;
+      needsAdditionalPassword: boolean;
+      needsWebAuthn: boolean;
+      needsDeviceApproval: boolean;
+      profile: { username: string } | null;
+    }>(qrCookie, 'query', 'wyre.session');
+    assert.equal(qrSession.authenticated, true);
+    assert.equal(qrSession.profile?.username, 'alice_wyre');
+    // A QR login is trusted: it must not ask for TOTP, PIN, password, WebAuthn or approval.
+    assert.deepEqual(
+      [qrSession.needsTotp, qrSession.needsPin, qrSession.needsAdditionalPassword, qrSession.needsWebAuthn, qrSession.needsDeviceApproval],
+      [false, false, false, false, false],
+    );
+    const qrSessions = await rpc<{ current: boolean; device: string }[]>(aliceCookie, 'query', 'wyre.activeSessions');
+    assert.ok(qrSessions.some((session) => !session.current && /QR Integration Device/i.test(session.device)));
     const reusedQr = await fetch(`${baseUrl}/auth/qr?token=${encodeURIComponent(qrLogin.token)}`, { redirect: 'manual' });
     assert.match(reusedQr.headers.get('location') ?? '', /authError=/);
 

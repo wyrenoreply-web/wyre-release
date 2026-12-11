@@ -142,7 +142,7 @@ export const wyreQueries = {
         needsDeviceApproval,
         requiresPhone: Boolean(profile.phone),
         profile: profile.pendingChallenge || needsPhoneSetup ? null : await serializeProfileWithAvatar(profile),
-        email: profile.email,
+        email: profile.isDecoy ? undefined : profile.email,
       };
     },
 

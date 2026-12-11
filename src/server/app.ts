@@ -123,6 +123,17 @@ async function start() {
       res.redirect(`/?authError=${encodeURIComponent(normalized.message)}`);
     }
   });
+  // JSON variant used by the design client, which owns the /auth/qr route and
+  // must not be redirected away from its single-page shell.
+  app.post('/api/auth/qr', async (req: UserRequest, res, next) => {
+    try {
+      assertSameOrigin(req);
+      await loginWithQrToken(req.body?.token, res, { userAgent: req.get('user-agent'), ip: req.ip, device: (req as DeviceRequest).device });
+      res.json({ ok: true });
+    } catch (error) {
+      next(error);
+    }
+  });
   app.post('/api/auth/logout', async (req: UserRequest, res, next) => {
     try {
       assertSameOrigin(req);

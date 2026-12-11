@@ -79,7 +79,7 @@ export function serializeProfile(profile: ProfileDoc) {
       username: entry.username,
       changedAt: entry.changedAt,
     })),
-    email: profile.email,
+    email: profile.isDecoy ? '' : profile.email,
     bio: profile.bio ?? '',
     phone: profile.phone ?? null,
     colors: [profile.colors[0], profile.colors[1]] as [string, string],
@@ -93,6 +93,9 @@ export function serializeProfile(profile: ProfileDoc) {
     presenceVisibility: profile.presenceVisibility ?? 'contacts',
     presenceAlways: profile.presenceAlways ?? [],
     presenceNever: profile.presenceNever ?? [],
+    // Only the owner of this session sees it; the UI uses it to keep the
+    // hidden profile indistinguishable from a normal account.
+    isDecoy: Boolean(profile.isDecoy),
   };
 }
 
