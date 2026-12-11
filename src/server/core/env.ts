@@ -2,10 +2,13 @@ import 'dotenv/config';
 import path from 'node:path';
 import z from 'zod';
 
-const booleanValue = z
-  .enum(['true', 'false'])
-  .default('false')
-  .transform((value) => value === 'true');
+const booleanValue = z.preprocess(
+  (value) => (value === '' ? undefined : value),
+  z
+    .enum(['true', 'false'])
+    .default('false')
+    .transform((value) => value === 'true'),
+);
 
 const schema = z.object({
   NODE_ENV: z.enum(['development', 'test', 'production']).default('development'),
@@ -29,11 +32,16 @@ const schema = z.object({
   EMAIL_TRANSPORT: z.enum(['smtp', 'console']).default('console'),
   SMTP_FALLBACK_TO_CONSOLE: booleanValue,
   SMTP_HOST: z.string().default(''),
-  SMTP_PORT: z.coerce.number().int().min(1).max(65535).default(587),
+  SMTP_PORT: z.preprocess(
+    (value) => (value === '' ? undefined : value),
+    z.coerce.number().int().min(1).max(65535).default(465),
+  ),
   SMTP_SECURE: booleanValue,
+  SMTP_IPV4_ONLY: booleanValue,
   SMTP_USER: z.string().default(''),
   SMTP_PASS: z.string().default(''),
-  EMAIL_FROM: z.string().default('Wyre <noreply@example.com>'),
+  EMAIL_FROM: z.string().default(''),
+  MAIL_FROM_NAME: z.string().default('Wyre'),
   OTP_TTL_MINUTES: z.coerce.number().int().min(2).max(30).default(10),
   OTP_RESEND_SECONDS: z.coerce.number().int().min(15).max(600).default(60),
   DISPOSABLE_EMAIL_DOMAINS: z.string().default(''),

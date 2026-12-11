@@ -1,5 +1,7 @@
 import { createHash, randomBytes, randomInt, timingSafeEqual, scrypt as scryptCallback } from 'node:crypto';
 import { createRequire } from 'node:module';
+import { isIP } from 'node:net';
+import { lookup, resolve4 } from 'node:dns/promises';
 import { promisify } from 'node:util';
 import type { NextFunction, Request, Response } from 'express';
 import nodemailer from 'nodemailer';
@@ -221,16 +223,55 @@ async function markExistingProfileChallenge(userId: ObjectId) {
   }
 }
 
-let mailer: nodemailer.Transporter | null = null;
+let mailerPromise: Promise<nodemailer.Transporter> | null = null;
 
-function getMailer() {
-  mailer ??= nodemailer.createTransport({
-    host: env.SMTP_HOST,
+async function resolveIpv4(host: string) {
+  try {
+    const addresses = await resolve4(host);
+    if (addresses[0]) return addresses[0];
+  } catch {
+    // fall through to the OS resolver
+  }
+  const { address } = await lookup(host, { family: 4 });
+  return address;
+}
+
+async function createMailer() {
+  const smtpHost = env.SMTP_HOST;
+  // Some VPN/TUN setups have a resolved but unreachable IPv6 route. Nodemailer may pick
+  // an AAAA address at random and fail with ESOCKET, so pin the socket to IPv4.
+  const connectHost = env.SMTP_IPV4_ONLY && smtpHost && !isIP(smtpHost) ? await resolveIpv4(smtpHost) : smtpHost;
+  const useIpLiteral = connectHost !== smtpHost;
+  return nodemailer.createTransport({
+    host: connectHost,
     port: env.SMTP_PORT,
     secure: env.SMTP_SECURE,
     auth: { user: env.SMTP_USER, pass: env.SMTP_PASS },
+    ...(useIpLiteral ? { servername: smtpHost, tls: { servername: smtpHost } } : {}),
   });
-  return mailer;
+}
+
+export function getMailer() {
+  if (!mailerPromise) {
+    mailerPromise = createMailer().catch((error) => {
+      mailerPromise = null;
+      throw error;
+    });
+  }
+  return mailerPromise;
+}
+
+export async function deliverLoginEmail(email: string, code: string, magicLinkUrl: string) {
+  const html = magicLinkEmail({ name: '', email, code, magicLinkUrl });
+  const fromName = (env.MAIL_FROM_NAME.trim() || 'Wyre').replace(/"/g, '');
+  const fromAddress = env.EMAIL_FROM.trim() || (env.SMTP_USER ? `"${fromName}" <${env.SMTP_USER}>` : `"${fromName}" <noreply@example.com>`);
+  await (await getMailer()).sendMail({
+    from: fromAddress,
+    to: email,
+    subject: 'Ваш код входа в Wyre',
+    html,
+    text: `Код входа в Wyre:\n\n${code}\n\nСсылка для входа:\n${magicLinkUrl}`,
+  });
 }
 
 export async function sendLoginCode(rawEmail: unknown, requestIp = 'unknown') {
@@ -274,41 +315,36 @@ export async function sendLoginCode(rawEmail: unknown, requestIp = 'unknown') {
   });
 
   const magicLinkUrl = `${env.SITE_URL.replace(/\/$/, '')}/auth/magic-link?token=${encodeURIComponent(magicToken)}`;
-  const html = magicLinkEmail({ name: '', email, code, magicLinkUrl });
   try {
     if (env.EMAIL_TRANSPORT === 'console') {
       console.info(`[Wyre development OTP] ${email}: ${code}`);
       console.info(`[Wyre development magic link] ${magicLinkUrl}`);
     } else {
-      await getMailer().sendMail({
-        from: env.EMAIL_FROM,
-        to: email,
-        subject: 'Ваш код входа в Wyre',
-        html,
-        text: `Код входа в Wyre: ${code}\n\nСсылка для входа: ${magicLinkUrl}`,
-      });
+      await deliverLoginEmail(email, code, magicLinkUrl);
     }
   } catch (error) {
-    const smtpCode = typeof error === 'object' && error && 'code' in error ? String(error.code) : '';
+    const details = error && typeof error === 'object' ? (error as Record<string, unknown>) : {};
+    const smtpCode = typeof details.code === 'string' ? details.code : '';
+    const responseCode = Number(details.responseCode);
+    console.error('Ошибка отправки письма через SMTP', {
+      code: smtpCode || 'UNKNOWN',
+      message: typeof details.message === 'string' ? details.message.slice(0, 500) : '',
+      command: typeof details.command === 'string' ? details.command : undefined,
+      syscall: typeof details.syscall === 'string' ? details.syscall : undefined,
+      responseCode: Number.isFinite(responseCode) ? responseCode : undefined,
+    });
     if (env.NODE_ENV !== 'production' && env.SMTP_FALLBACK_TO_CONSOLE) {
-      console.warn(
-        smtpCode === 'EAUTH'
-          ? 'Яндекс отклонил SMTP-вход. Временно показываем OTP в консоли разработки.'
-          : 'SMTP недоступен. Временно показываем OTP в консоли разработки.',
-      );
+      console.warn('SMTP недоступен. Временно показываем OTP в консоли разработки.');
       console.info(`[Wyre development OTP] ${email}: ${code}`);
       console.info(`[Wyre development magic link] ${magicLinkUrl}`);
       return { ok: true };
     }
     await dbOtps.deleteOne({ _id: insertedId });
-    if (smtpCode === 'EAUTH') {
-      throw new AppError(
-        'Яндекс отклонил SMTP-вход. Включите доступ почтовых клиентов и используйте пароль приложения для этого же ящика.',
-        503,
-        'SMTP_AUTH_FAILED',
-      );
-    }
-    throw new AppError('Не удалось отправить код по email. Проверьте SMTP-настройки.', 503, 'SMTP_UNAVAILABLE');
+    throw new AppError(
+      'Не удалось отправить письмо, попробуйте позже',
+      503,
+      smtpCode === 'EAUTH' ? 'SMTP_AUTH_FAILED' : 'SMTP_UNAVAILABLE',
+    );
   }
   return { ok: true };
 }

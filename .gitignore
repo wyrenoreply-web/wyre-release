@@ -59,3 +59,8 @@ my-app/
 
 # Test logs
 test-output.log
+# agent backups
+*.old.*
+*.old[0-9].*
+*.old[0-9]
+.env.old*
