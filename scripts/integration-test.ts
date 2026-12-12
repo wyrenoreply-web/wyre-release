@@ -925,8 +925,6 @@ async function run() {
     await rpc(bobCookie, 'mutation', 'wyre.sendMessage', { chatId, text: 'После разблокировки', kind: 'text' });
     await rpc(aliceCookie, 'mutation', 'wyre.updateSettings', { themeId: 7, fontSize: 18, font: 'rounded', autoTheme: true, dnd: true, dndFrom: '22:30', dndTo: '07:15', previews: false });
     await rpc(aliceCookie, 'mutation', 'wyre.toggleMuteChat', { chatId });
-    const dbgChat = await mongoClient.db(dbName).collection('wyreChats').findOne({ _id: new ObjectId(chatId) });
-    console.info('DEBUG members after toggle:', JSON.stringify(dbgChat?.members));
     assert.equal((await rpc<{ id: string; muted: boolean }[]>(aliceCookie, 'query', 'wyre.listChats')).find((chat) => chat.id === chatId)?.muted, true);
     assert.equal((await rpc<{ id: string; muted: boolean }[]>(bobCookie, 'query', 'wyre.listChats')).find((chat) => chat.id === chatId)?.muted, false);
     const muteUntil = new Date(Date.now() + 8 * 60 * 60 * 1000);
