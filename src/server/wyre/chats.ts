@@ -187,7 +187,24 @@ async function serializeChat(chat: ChatDoc, viewerId: string, profiles: Map<stri
   };
 }
 
-async function serializeMessage(message: MessageDoc, viewerId: string, viewerUsername: string, memberCount: number, previous?: MessageDoc, bookmarked = false, canManagePoll = false) {
+interface MessageAuthorInfo {
+  name: string;
+  initials?: string;
+  colors?: [string, string];
+  avatarUrl?: string | null;
+}
+
+async function authorInfoOf(profile: ProfileDoc | undefined): Promise<MessageAuthorInfo> {
+  if (!profile) return { name: 'Участник' };
+  return {
+    name: profile.name || 'Участник',
+    initials: profile.initials,
+    colors: [profile.colors[0], profile.colors[1]] as [string, string],
+    avatarUrl: await avatarUrlOf(profile),
+  };
+}
+
+async function serializeMessage(message: MessageDoc, viewerId: string, viewerUsername: string, memberCount: number, previous?: MessageDoc, bookmarked = false, canManagePoll = false, author?: MessageAuthorInfo) {
   const createdAt = new Date(message.createdAt);
   const mine = message.authorId === viewerId;
   const readers = (message.readBy ?? []).filter((id) => id !== message.authorId);
@@ -240,11 +257,18 @@ async function serializeMessage(message: MessageDoc, viewerId: string, viewerUse
     id: message._id.toString(),
     topicId: message.topicId ?? undefined,
     mine,
+    authorId: message.authorId,
+    authorName: author?.name ?? 'Участник',
+    authorInitials: author?.initials,
+    authorColors: author?.colors,
+    authorAvatarUrl: author?.avatarUrl ?? undefined,
     text: message.text,
+    createdAt: createdAt.toISOString(),
     time: formatTime(createdAt),
     date: showDate ? formatDayLabel(createdAt) : undefined,
     reaction: message.reaction ?? undefined,
     kind: message.kind,
+    replyToId: message.replyToId ?? undefined,
     actions: message.actions?.map((action) => ({ id: action.id, label: action.label })) ?? undefined,
     usedActionId: message.usedActionId ?? undefined,
     status,
@@ -969,6 +993,11 @@ export const chatQueries = {
         const messages = (await dbMessages.fetch(topicId ? { ...activeMessageFilter(chatId), topicId } : activeMessageFilter(chatId), { sort: { createdAt: -1, _id: -1 }, limit: 500 })).reverse();
         const bookmarks = await dbMessageBookmarks.fetch({ userId: viewerId, messageId: { $in: messages.map((message) => message._id.toString()) } });
         const bookmarked = new Set(bookmarks.map((entry) => entry.messageId));
+        const authorProfiles = await loadProfiles([...new Set(messages.map((message) => message.authorId))].filter((id) => ObjectId.isValid(id)));
+        const authorInfos = new Map<string, MessageAuthorInfo>();
+        await Promise.all([...authorProfiles.entries()].map(async ([id, authorProfile]) => {
+          authorInfos.set(id, await authorInfoOf(authorProfile));
+        }));
         return Promise.all(
           messages.map((message, index) =>
             serializeMessage(
@@ -979,6 +1008,7 @@ export const chatQueries = {
               messages[index - 1],
               bookmarked.has(message._id.toString()),
               chat.kind === 'group' && ['owner', 'admin'].includes(groupRole(chat, viewerId)),
+              authorInfos.get(message.authorId) ?? { name: 'Участник' },
             )
           )
         );
@@ -1774,6 +1804,7 @@ export const chatMutations = {
       previous ?? undefined,
       false,
       chat.kind === 'group' && ['owner', 'admin'].includes(groupRole(chat, viewerId)),
+      await authorInfoOf(profile),
     );
 
     return { messageId: insertedId.toString(), message };
