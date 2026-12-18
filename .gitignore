@@ -64,3 +64,5 @@ test-output.log
 *.old[0-9].*
 *.old[0-9]
 .env.old*
+
+.integration-*
