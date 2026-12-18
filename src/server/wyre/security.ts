@@ -281,6 +281,7 @@ export const securityMutations = {
       webauthnAccountVerified: Boolean(settings?.webauthnAccountEnabled),
       webauthnAppVerified: Boolean(settings?.webauthnAppEnabled),
       appLockEnabled: Boolean(settings?.webauthnAppEnabled),
+      appLocked: false,
     } });
     return { done: true };
   },
@@ -299,6 +300,7 @@ export const securityMutations = {
       webauthnAccountVerified: Boolean(settings?.webauthnAccountEnabled),
       webauthnAppVerified: Boolean(settings?.webauthnAppEnabled),
       appLockEnabled: Boolean(settings?.webauthnAppEnabled),
+      appLocked: false,
     } });
     return { done: true };
   },

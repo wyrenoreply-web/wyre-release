@@ -101,6 +101,7 @@ export async function resolveUserFromCookie(cookieHeader: string | undefined) {
       webauthnAppVerified,
       deviceApproved: session.deviceApproved !== false,
       additionalPasswordVerified: Boolean(session.additionalPasswordVerified),
+      appLocked: Boolean(session.appLocked),
     } satisfies UserInfo,
     tokenHash,
   };

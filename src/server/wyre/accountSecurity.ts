@@ -10,6 +10,7 @@ import {
   dbMessageBookmarks,
   dbMessages,
   dbProfiles,
+  dbPushSubscriptions,
   dbReminders,
   dbScheduledMessages,
   dbSettings,
@@ -218,7 +219,11 @@ export const accountSecurityMutations = {
     const { password } = z.object({ password: passwordSchema() }).parse(args);
     await dbUsers.updateOne({ _id: profile.userId }, { $set: { loginPasswordVerifier: await hashPassword(password), loginPasswordFailedAttempts: 0, loginPasswordLockedUntil: null } });
     // A new password must invalidate every other session.
-    if (sessionTokenHash) await dbSessions.deleteMany({ userId: profile.userId, tokenHash: { $ne: sessionTokenHash } });
+    if (sessionTokenHash) {
+      await dbSessions.deleteMany({ userId: profile.userId, tokenHash: { $ne: sessionTokenHash } });
+      // Revoked devices must stop receiving push notifications immediately.
+      await dbPushSubscriptions.deleteMany({ userId: profile.userId.toString(), sessionTokenHash: { $ne: sessionTokenHash } });
+    }
     return { enabled: true };
   },
 
@@ -269,7 +274,7 @@ export const accountSecurityMutations = {
       await dbSessions.updateOne({ _id: session._id }, { $set: { additionalPasswordAttempts: attempts } });
       throw new ValidationError('Неверный дополнительный пароль', 'INVALID_ADDITIONAL_PASSWORD');
     }
-    await dbSessions.updateOne({ _id: session._id }, { $set: { additionalPasswordVerified: true, additionalPasswordAttempts: 0 } });
+    await dbSessions.updateOne({ _id: session._id }, { $set: { additionalPasswordVerified: true, additionalPasswordAttempts: 0, appLocked: false } });
     return { done: true };
   },
 

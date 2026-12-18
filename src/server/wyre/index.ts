@@ -70,6 +70,7 @@ export const wyreQueries = {
           needsAdditionalPassword: false,
           needsWebAuthn: false,
           needsDeviceApproval: false,
+          needsAppUnlock: false,
           requiresPhone: false,
           profile: null,
         };
@@ -87,6 +88,7 @@ export const wyreQueries = {
           needsAdditionalPassword: false,
           needsWebAuthn: false,
           needsDeviceApproval: false,
+          needsAppUnlock: false,
           requiresPhone: false,
           profile: null,
           email: await primaryEmail(user.id),
@@ -100,6 +102,29 @@ export const wyreQueries = {
 
       const needsPhoneSetup = phoneSetupPending(profile);
       const settings = await dbSettings.findOne({ userId: profile.userId.toString() });
+      // A locked application hides the profile and every data endpoint until
+      // the user proves ownership again with PIN or the additional password.
+      if (user.appLocked) {
+        return {
+          authenticated: true,
+          needsProfile: false,
+          needsPhoneSetup: false,
+          needsChallenge: false,
+          needsTotp: false,
+          needsPin: false,
+          needsAdditionalPassword: false,
+          needsWebAuthn: false,
+          needsDeviceApproval: false,
+          needsAppUnlock: true,
+          appUnlock: {
+            pin: Boolean(settings?.pinEnabled),
+            password: Boolean(settings?.additionalPasswordVerifier),
+          },
+          requiresPhone: Boolean(profile.phone),
+          profile: null,
+          email: profile.isDecoy ? undefined : profile.email,
+        };
+      }
       const needsTotp = Boolean(settings?.totpEnabled && !user.totpVerified);
       const needsPin = Boolean(settings?.pinEnabled && !user.pinVerified && !needsTotp);
       const needsAdditionalPassword = Boolean(settings?.additionalPasswordVerifier && !user.additionalPasswordVerified && !needsTotp && !needsPin);
@@ -109,19 +134,19 @@ export const wyreQueries = {
       ));
       const needsDeviceApproval = Boolean(!needsTotp && !needsPin && !needsAdditionalPassword && !needsWebAuthn && settings?.newDeviceApprovalEnabled && !user.deviceApproved);
       if (!profile.pendingChallenge && !needsPhoneSetup && needsTotp) {
-        return { authenticated: true, needsProfile: false, needsPhoneSetup: false, needsChallenge: false, needsTotp: true, needsPin: false, needsAdditionalPassword: false, needsWebAuthn: false, needsDeviceApproval: false, requiresPhone: Boolean(profile.phone), profile: null, email: profile.email };
+        return { authenticated: true, needsProfile: false, needsPhoneSetup: false, needsChallenge: false, needsTotp: true, needsPin: false, needsAdditionalPassword: false, needsWebAuthn: false, needsDeviceApproval: false, needsAppUnlock: false, requiresPhone: Boolean(profile.phone), profile: null, email: profile.email };
       }
       if (!profile.pendingChallenge && !needsPhoneSetup && needsPin) {
-        return { authenticated: true, needsProfile: false, needsPhoneSetup: false, needsChallenge: false, needsTotp: false, needsPin: true, needsAdditionalPassword: false, needsWebAuthn: false, needsDeviceApproval: false, requiresPhone: Boolean(profile.phone), profile: null, email: profile.email };
+        return { authenticated: true, needsProfile: false, needsPhoneSetup: false, needsChallenge: false, needsTotp: false, needsPin: true, needsAdditionalPassword: false, needsWebAuthn: false, needsDeviceApproval: false, needsAppUnlock: false, requiresPhone: Boolean(profile.phone), profile: null, email: profile.email };
       }
       if (!profile.pendingChallenge && !needsPhoneSetup && needsAdditionalPassword) {
-        return { authenticated: true, needsProfile: false, needsPhoneSetup: false, needsChallenge: false, needsTotp: false, needsPin: false, needsAdditionalPassword: true, needsWebAuthn: false, needsDeviceApproval: false, requiresPhone: Boolean(profile.phone), profile: null, email: profile.email };
+        return { authenticated: true, needsProfile: false, needsPhoneSetup: false, needsChallenge: false, needsTotp: false, needsPin: false, needsAdditionalPassword: true, needsWebAuthn: false, needsDeviceApproval: false, needsAppUnlock: false, requiresPhone: Boolean(profile.phone), profile: null, email: profile.email };
       }
       if (!profile.pendingChallenge && !needsPhoneSetup && needsWebAuthn) {
-        return { authenticated: true, needsProfile: false, needsPhoneSetup: false, needsChallenge: false, needsTotp: false, needsPin: false, needsAdditionalPassword: false, needsWebAuthn: true, needsDeviceApproval: false, requiresPhone: Boolean(profile.phone), profile: null, email: profile.email };
+        return { authenticated: true, needsProfile: false, needsPhoneSetup: false, needsChallenge: false, needsTotp: false, needsPin: false, needsAdditionalPassword: false, needsWebAuthn: true, needsDeviceApproval: false, needsAppUnlock: false, requiresPhone: Boolean(profile.phone), profile: null, email: profile.email };
       }
       if (!profile.pendingChallenge && !needsPhoneSetup && needsDeviceApproval) {
-        return { authenticated: true, needsProfile: false, needsPhoneSetup: false, needsChallenge: false, needsTotp: false, needsPin: false, needsAdditionalPassword: false, needsWebAuthn: false, needsDeviceApproval: true, requiresPhone: Boolean(profile.phone), profile: null, email: profile.email };
+        return { authenticated: true, needsProfile: false, needsPhoneSetup: false, needsChallenge: false, needsTotp: false, needsPin: false, needsAdditionalPassword: false, needsWebAuthn: false, needsDeviceApproval: true, needsAppUnlock: false, requiresPhone: Boolean(profile.phone), profile: null, email: profile.email };
       }
       if (!profile.pendingChallenge && !needsPhoneSetup && !needsTotp && !needsPin && !needsAdditionalPassword && !needsWebAuthn && !needsDeviceApproval) {
         await dbProfiles.updateOneSilent({ _id: profile._id }, { $set: { lastSeenAt: new Date() } });
@@ -140,6 +165,7 @@ export const wyreQueries = {
         needsAdditionalPassword,
         needsWebAuthn,
         needsDeviceApproval,
+        needsAppUnlock: false,
         requiresPhone: Boolean(profile.phone),
         profile: profile.pendingChallenge || needsPhoneSetup ? null : await serializeProfileWithAvatar(profile),
         email: profile.isDecoy ? undefined : profile.email,

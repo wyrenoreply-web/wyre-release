@@ -7,6 +7,7 @@ export interface UserInfo {
   webauthnAppVerified?: boolean;
   deviceApproved?: boolean;
   additionalPasswordVerified?: boolean;
+  appLocked?: boolean;
 }
 
 export interface RpcContext {

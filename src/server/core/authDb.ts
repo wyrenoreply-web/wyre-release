@@ -48,6 +48,8 @@ export interface SessionDocument {
   deviceApproved?: boolean;
   additionalPasswordVerified?: boolean;
   additionalPasswordAttempts?: number;
+  /** Set by wyre.lockApp; cleared by any successful unlock factor. */
+  appLocked?: boolean;
 }
 
 export interface OtpDocument {

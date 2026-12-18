@@ -1367,6 +1367,127 @@ async function run() {
     assert.equal((await rpc<{ deviceCount: number }>(bobCookie, 'query', 'wyre.pushStatus')).deviceCount, 0);
     await rpc(bobCookie, 'mutation', 'wyre.markChatRead', { chatId });
 
+    // Changing the login password revokes other sessions together with their
+    // push subscriptions, while the current session keeps its own subscription.
+    const pushyEmail = 'pushy@example.com';
+    const pushyCookie = await register(pushyEmail, 'Пуш', 'pushy_wyre');
+    await mongoClient.db(dbName).collection('wyreOtps').deleteMany({ email: pushyEmail });
+    const pushyLoginOutput = output.length;
+    await json('/api/auth/send-code', { email: pushyEmail });
+    const pushySecond = await json<{ ok: true }>('/api/auth/verify-code', { email: pushyEmail, code: await codeFor(pushyEmail, pushyLoginOutput) });
+    assert.ok(pushySecond.cookie);
+    await rpc(pushySecond.cookie, 'mutation', 'wyre.verifyUsername', { username: 'pushy_wyre' });
+    assert.equal((await rpc<{ profile: { username: string } }>(pushySecond.cookie, 'query', 'wyre.session')).profile.username, 'pushy_wyre');
+    await rpc(pushyCookie, 'mutation', 'wyre.subscribePush', { endpoint: `https://127.0.0.1:${pushPort}/push-current`, keys: pushKeys, userAgent: 'Current Device' });
+    await rpc(pushySecond.cookie, 'mutation', 'wyre.subscribePush', { endpoint: `https://127.0.0.1:${pushPort}/push-other`, keys: pushKeys, userAgent: 'Other Device' });
+    assert.equal((await rpc<{ deviceCount: number }>(pushyCookie, 'query', 'wyre.pushStatus')).deviceCount, 2);
+    await rpc(pushyCookie, 'mutation', 'wyre.setLoginPassword', { password: 'pushy-login-password-2026' });
+    const pushyStatus = await rpc<{ deviceCount: number; currentDeviceSubscribed: boolean }>(pushyCookie, 'query', 'wyre.pushStatus');
+    assert.equal(pushyStatus.deviceCount, 1);
+    assert.equal(pushyStatus.currentDeviceSubscribed, true);
+    assert.equal((await rpc<{ authenticated: boolean }>(pushySecond.cookie, 'query', 'wyre.session')).authenticated, false);
+    await rpc(pushyCookie, 'mutation', 'wyre.unsubscribePush', {});
+    await rpc(pushyCookie, 'mutation', 'wyre.disableLoginPassword', { password: 'pushy-login-password-2026' });
+
+    // Server-side application lock: wyre.lockApp freezes the session until PIN
+    // or the additional password (or a decoy PIN / WebAuthn / native unlock)
+    // clears appLocked; every data endpoint answers 403 APP_LOCKED meanwhile.
+    assert.equal((await rpc<{ needsAppUnlock: boolean }>('', 'query', 'wyre.session')).needsAppUnlock, false);
+    assert.equal((await rpcError('', 'mutation', 'wyre.lockApp')).status, 401);
+    const lockEmail = 'lock@example.com';
+    const lockCookie = await register(lockEmail, 'Лок', 'lock_wyre');
+    assert.equal((await rpcError(lockCookie, 'mutation', 'wyre.lockApp')).body.error?.message, 'Сначала задайте PIN-код или дополнительный пароль');
+    await rpc(lockCookie, 'mutation', 'wyre.setPin', { pin: '2580' });
+    assert.deepEqual(await rpc<{ locked: boolean }>(lockCookie, 'mutation', 'wyre.lockApp'), { locked: true });
+    const lockedSession = await rpc<{
+      authenticated: boolean;
+      needsAppUnlock: boolean;
+      needsPin: boolean;
+      needsTotp: boolean;
+      needsChallenge: boolean;
+      appUnlock: { pin: boolean; password: boolean };
+      profile: null;
+    }>(lockCookie, 'query', 'wyre.session');
+    assert.equal(lockedSession.authenticated, true);
+    assert.equal(lockedSession.needsAppUnlock, true);
+    assert.equal(lockedSession.needsPin, false);
+    assert.equal(lockedSession.needsTotp, false);
+    assert.equal(lockedSession.needsChallenge, false);
+    assert.equal(lockedSession.profile, null);
+    assert.deepEqual(lockedSession.appUnlock, { pin: true, password: false });
+    const lockedChats = await rpcError(lockCookie, 'query', 'wyre.listChats');
+    assert.equal(lockedChats.status, 403);
+    assert.equal(lockedChats.body.error?.code, 'APP_LOCKED');
+    assert.equal((await rpcError(lockCookie, 'query', 'wyre.pinStatus')).body.error?.code, 'APP_LOCKED');
+    assert.equal((await rpcError(lockCookie, 'mutation', 'wyre.verifyPinLogin', { pin: '0000' })).body.error?.code, 'INVALID_PIN');
+    assert.equal((await rpc<{ done: boolean }>(lockCookie, 'mutation', 'wyre.verifyPinLogin', { pin: '2580' })).done, true);
+    assert.equal((await rpc<{ profile: { username: string } | null; needsAppUnlock: boolean }>(lockCookie, 'query', 'wyre.session')).profile?.username, 'lock_wyre');
+    assert.ok(Array.isArray(await rpc<unknown[]>(lockCookie, 'query', 'wyre.listChats')));
+    assert.equal(await mongoClient.db(dbName).collection('wyreSessions').countDocuments({ appLocked: true }), 0);
+
+    // Native (Android shell) unlock clears the lock as well.
+    await rpc(lockCookie, 'mutation', 'wyre.lockApp');
+    assert.equal((await rpcError(lockCookie, 'query', 'wyre.listChats')).body.error?.code, 'APP_LOCKED');
+    assert.equal((await rpc<{ done: boolean }>(lockCookie, 'mutation', 'wyre.verifyNativeAppUnlock')).done, true);
+    assert.equal((await rpc<{ profile: { username: string } | null }>(lockCookie, 'query', 'wyre.session')).profile?.username, 'lock_wyre');
+
+    // The additional password also unlocks a locked application.
+    await rpc(lockCookie, 'mutation', 'wyre.setAdditionalPassword', { password: 'lock-second-secret-2026' });
+    await rpc(lockCookie, 'mutation', 'wyre.lockApp');
+    const bothLocked = await rpc<{ needsAppUnlock: boolean; appUnlock: { pin: boolean; password: boolean } }>(lockCookie, 'query', 'wyre.session');
+    assert.equal(bothLocked.needsAppUnlock, true);
+    assert.deepEqual(bothLocked.appUnlock, { pin: true, password: true });
+    assert.equal((await rpcError(lockCookie, 'mutation', 'wyre.verifyAdditionalPasswordLogin', { password: 'definitely-wrong-secret' })).body.error?.code, 'INVALID_ADDITIONAL_PASSWORD');
+    assert.equal((await rpc<{ done: boolean }>(lockCookie, 'mutation', 'wyre.verifyAdditionalPasswordLogin', { password: 'lock-second-secret-2026' })).done, true);
+    assert.equal((await rpc<{ profile: { username: string } | null }>(lockCookie, 'query', 'wyre.session')).profile?.username, 'lock_wyre');
+
+    // A decoy code on the lock screen switches the session to the hidden profile
+    // and clears the lock exactly like a normal login would.
+    await rpc(lockCookie, 'mutation', 'wyre.setDecoyCode', { code: '9876' });
+    await rpc(lockCookie, 'mutation', 'wyre.lockApp');
+    assert.equal((await rpcError(lockCookie, 'query', 'wyre.listChats')).body.error?.code, 'APP_LOCKED');
+    assert.equal((await rpc<{ done: boolean }>(lockCookie, 'mutation', 'wyre.verifyPinLogin', { pin: '9876' })).done, true);
+    const lockDecoySession = await rpc<{ profile: { username: string; isDecoy?: boolean } | null; needsAppUnlock: boolean }>(lockCookie, 'query', 'wyre.session');
+    assert.notEqual(lockDecoySession.profile?.username, 'lock_wyre');
+    assert.equal(lockDecoySession.profile?.isDecoy, true);
+    assert.equal(lockDecoySession.needsAppUnlock, false);
+    assert.deepEqual(await rpc<unknown[]>(lockCookie, 'query', 'wyre.listChats'), []);
+
+    // Five wrong PIN attempts on a locked session destroy it server-side.
+    await mongoClient.db(dbName).collection('wyreOtps').deleteMany({ email: lockEmail });
+    const lockLoginOutput = output.length;
+    await json('/api/auth/send-code', { email: lockEmail });
+    const lockLogin = await json<{ ok: true }>('/api/auth/verify-code', { email: lockEmail, code: await codeFor(lockEmail, lockLoginOutput) });
+    assert.ok(lockLogin.cookie);
+    await rpc(lockLogin.cookie, 'mutation', 'wyre.verifyUsername', { username: 'lock_wyre' });
+    assert.equal((await rpc<{ needsPin: boolean }>(lockLogin.cookie, 'query', 'wyre.session')).needsPin, true);
+    await rpc(lockLogin.cookie, 'mutation', 'wyre.verifyPinLogin', { pin: '2580' });
+    await rpc(lockLogin.cookie, 'mutation', 'wyre.verifyAdditionalPasswordLogin', { password: 'lock-second-secret-2026' });
+    await rpc(lockLogin.cookie, 'mutation', 'wyre.lockApp');
+    for (let attempt = 0; attempt < 5; attempt += 1) {
+      const failed = await rpcError(lockLogin.cookie, 'mutation', 'wyre.verifyPinLogin', { pin: '0000' });
+      assert.equal(failed.body.error?.code, attempt === 4 ? 'PIN_LOCKED' : 'INVALID_PIN');
+    }
+    assert.equal((await rpc<{ authenticated: boolean }>(lockLogin.cookie, 'query', 'wyre.session')).authenticated, false);
+
+    // With only the additional password configured the lock still works and
+    // disappears once no unlock factor is left.
+    await mongoClient.db(dbName).collection('wyreOtps').deleteMany({ email: lockEmail });
+    const lockLogin2Output = output.length;
+    await json('/api/auth/send-code', { email: lockEmail });
+    const lockLogin2 = await json<{ ok: true }>('/api/auth/verify-code', { email: lockEmail, code: await codeFor(lockEmail, lockLogin2Output) });
+    assert.ok(lockLogin2.cookie);
+    await rpc(lockLogin2.cookie, 'mutation', 'wyre.verifyUsername', { username: 'lock_wyre' });
+    await rpc(lockLogin2.cookie, 'mutation', 'wyre.verifyPinLogin', { pin: '2580' });
+    await rpc(lockLogin2.cookie, 'mutation', 'wyre.verifyAdditionalPasswordLogin', { password: 'lock-second-secret-2026' });
+    await rpc(lockLogin2.cookie, 'mutation', 'wyre.disableDecoy', { code: '9876' });
+    await rpc(lockLogin2.cookie, 'mutation', 'wyre.disablePin', { pin: '2580' });
+    await rpc(lockLogin2.cookie, 'mutation', 'wyre.lockApp');
+    assert.deepEqual((await rpc<{ appUnlock: { pin: boolean; password: boolean } }>(lockLogin2.cookie, 'query', 'wyre.session')).appUnlock, { pin: false, password: true });
+    await rpc(lockLogin2.cookie, 'mutation', 'wyre.verifyAdditionalPasswordLogin', { password: 'lock-second-secret-2026' });
+    await rpc(lockLogin2.cookie, 'mutation', 'wyre.disableAdditionalPassword', { password: 'lock-second-secret-2026' });
+    assert.equal((await rpcError(lockLogin2.cookie, 'mutation', 'wyre.lockApp')).body.error?.message, 'Сначала задайте PIN-код или дополнительный пароль');
+
     // Memory album groups the real conversation media into a timeline.
     const memoryTicket = await rpc<{ url: string; fields: Record<string, string>; filePath: string }>(aliceCookie, 'mutation', 'wyre.requestAttachmentUpload', {
       chatId, fileName: 'memory.png', fileSize: 8, contentType: 'image/png',

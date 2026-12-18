@@ -280,6 +280,7 @@ export const settingsMutations = {
         appLockEnabled: false,
         deviceApproved: true,
         pinAttempts: 0,
+        appLocked: false,
       } });
       return { done: true };
     }
@@ -292,8 +293,22 @@ export const settingsMutations = {
       await dbSessions.updateOne({ _id: session._id }, { $set: { pinAttempts: attempts } });
       throw new ValidationError('Неверный PIN-код', 'INVALID_PIN');
     }
-    await dbSessions.updateOne({ _id: session._id }, { $set: { pinVerified: true, pinAttempts: 0 } });
+    await dbSessions.updateOne({ _id: session._id }, { $set: { pinVerified: true, pinAttempts: 0, appLocked: false } });
     return { done: true };
+  },
+  lockApp: async (_args: unknown, { user, sessionTokenHash }: { user: UserInfo | null; sessionTokenHash?: string }) => {
+    const profile = await requireVerifiedProfile(user);
+    if (!sessionTokenHash) throw new ValidationError('Сессия не найдена');
+    const settings = await dbSettings.findOne({ userId: profile.userId.toString() });
+    if (!settings?.pinEnabled && !settings?.additionalPasswordVerifier) {
+      throw new ValidationError('Сначала задайте PIN-код или дополнительный пароль');
+    }
+    const result = await dbSessions.updateOne(
+      { tokenHash: sessionTokenHash, userId: profile.userId, expiresAt: { $gt: new Date() } },
+      { $set: { appLocked: true } },
+    );
+    if (!result.matchedCount) throw new ValidationError('Сессия не найдена');
+    return { locked: true };
   },
   blockUser: async (args: unknown, { user }: { user: UserInfo | null }) => {
     const profile = await requireVerifiedProfile(user); const blockerId = profile.userId.toString();

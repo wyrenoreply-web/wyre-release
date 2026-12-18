@@ -198,6 +198,7 @@ export async function requireVerifiedProfile(user: UserInfo | null) {
       'ACCOUNT_BANNED',
     );
   }
+  if (authUser.appLocked) throw new AppError('Приложение заблокировано. Разблокируйте его, чтобы продолжить', 403, 'APP_LOCKED');
   return profile;
 }
 
