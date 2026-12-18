@@ -1355,6 +1355,13 @@ async function run() {
     await delay(500);
     assert.equal(await mongoClient.db(dbName).collection('wyreNotificationJobs').countDocuments({ eventId: mutedMessage.messageId }), 0);
     await rpc(bobCookie, 'mutation', 'wyre.updateChatNotifications', { chatId, mode: 'all' });
+    // Manual "Do not disturb" with dndFrom === dndTo covers the whole day and
+    // suppresses push jobs regardless of the current time.
+    await rpc(bobCookie, 'mutation', 'wyre.updateSettings', { dnd: true, dndFrom: '00:00', dndTo: '00:00', timeZone: 'UTC' });
+    const dndMessage = await rpc<{ messageId: string }>(aliceCookie, 'mutation', 'wyre.sendMessage', { chatId, text: 'Сообщение в режиме тишины', kind: 'text' });
+    await delay(500);
+    assert.equal(await mongoClient.db(dbName).collection('wyreNotificationJobs').countDocuments({ eventId: dndMessage.messageId }), 0);
+    await rpc(bobCookie, 'mutation', 'wyre.updateSettings', { dnd: false, dndFrom: '23:00', dndTo: '08:00' });
     // Gone endpoints are removed on 410.
     await rpc(bobCookie, 'mutation', 'wyre.unsubscribePush', {});
     await rpc(bobCookie, 'mutation', 'wyre.subscribePush', { endpoint: `https://127.0.0.1:${pushPort}/push-gone`, keys: pushKeys });

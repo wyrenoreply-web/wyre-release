@@ -53,6 +53,9 @@ function insideDndWindow(now: Date, timeZone: string, from: string, to: string) 
   const current = minutesLocalHour(now, timeZone);
   const start = fromHour * 60 + fromMinute;
   const end = toHour * 60 + toMinute;
+  // Equal boundaries mean "around the clock": the user enabled DND without a
+  // narrower window, so it must hold at any time of day.
+  if (start === end) return true;
   return start <= end ? current >= start && current < end : current >= start || current < end;
 }
 
