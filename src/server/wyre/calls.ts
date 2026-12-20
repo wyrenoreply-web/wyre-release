@@ -25,7 +25,20 @@ const CALL_INVITE_TTL_MS = 30 * 60 * 1000;
  * backup, but the inserts are silent: a global broadcast per mouse move would
  * flood every connected client with refetches.
  */
-type CallControlEmit = (payload: { id: string; type: string; x: number | null; y: number | null; button: number | null; key: string | null }, targetUserId: string) => void;
+type CallControlEmit = (
+  payload: {
+    id: string;
+    callId: string;
+    sessionId: string;
+    type: string;
+    x: number | null;
+    y: number | null;
+    button: number | null;
+    key: string | null;
+    deltaY: number | null;
+  },
+  targetUserId: string,
+) => void;
 let callControlEmitter: CallControlEmit | null = null;
 export function setCallControlEmitter(emit: CallControlEmit) {
   callControlEmitter = emit;
@@ -64,11 +77,32 @@ async function sessionDeviceId(tokenHash: string | undefined): Promise<string | 
   return session?.deviceId ? session.deviceId.toString() : null;
 }
 
+/**
+ * Ends a pending/active remote-control session and drops its queued input
+ * events. A session only lives while the call, its controller and its target
+ * are all still in the call; `userIds` narrows this to sessions involving the
+ * participants who have just left (or gone stale).
+ */
+async function endRemoteControlSession(callId: ObjectId, userIds?: string[]): Promise<boolean> {
+  const call = await dbCalls.findOne({ _id: callId });
+  const control = call?.remoteControl;
+  if (!call || !control || !['pending', 'active'].includes(control.status)) return false;
+  if (userIds && !userIds.includes(control.controllerId) && !userIds.includes(control.targetId)) return false;
+  const result = await dbCalls.updateOne(
+    { _id: callId, 'remoteControl.sessionId': control.sessionId, 'remoteControl.status': { $in: ['pending', 'active'] } },
+    { $set: { 'remoteControl.status': 'ended', 'remoteControl.endedAt': new Date() } },
+  );
+  if (result.matchedCount) await dbCallControlEvents.deleteMany({ callId: callId.toString(), sessionId: control.sessionId });
+  return Boolean(result.matchedCount);
+}
+
 async function endCall(callId: ObjectId, reason: 'hangup' | 'declined' | 'missed' | 'stale' | 'failed') {
   await dbCalls.updateOne(
     { _id: callId, status: { $ne: 'ended' } },
     { $set: { status: 'ended', endedAt: new Date(), endReason: reason } }
   );
+  await endRemoteControlSession(callId);
+  await dbCallControlEvents.deleteMany({ callId: callId.toString() });
 }
 
 /**
@@ -105,7 +139,12 @@ async function reapIfDead(call: CallDoc): Promise<CallDoc | null> {
       return null;
     }
     await dbCalls.updateOne({ _id: call._id }, { $set: { participants } });
-    return { ...call, participants } as CallDoc;
+    const rcEnded = await endRemoteControlSession(call._id, stale.map((p) => p.userId));
+    return {
+      ...call,
+      participants,
+      ...(rcEnded && call.remoteControl ? { remoteControl: { ...call.remoteControl, status: 'ended' as const, endedAt: new Date() } } : {}),
+    } as CallDoc;
   }
 
   return null;
@@ -327,7 +366,7 @@ export const callQueries = {
     return new LiveData({
       fetch: async () => {
         const events = await dbCallControlEvents.fetch({ callId, sessionId, targetId: viewerId }, { sort: { createdAt: 1 }, limit: 200 });
-        return events.map((event) => ({ id: event._id.toString(), type: event.type, x: event.x, y: event.y, button: event.button, key: event.key }));
+        return events.map((event) => ({ id: event._id.toString(), type: event.type, x: event.x, y: event.y, button: event.button, key: event.key, deltaY: event.deltaY ?? null }));
       },
       watch: ({ publish }) => {
         const stream = dbCallControlEvents.watch([{ $match: { 'fullDocument.callId': callId, 'fullDocument.sessionId': sessionId, 'fullDocument.targetId': viewerId } }]);
@@ -494,20 +533,22 @@ export const callMutations = {
     const viewerId = profile.userId.toString();
     const input = z.object({
       callId: z.string(),
-      type: z.enum(['pointer_move', 'pointer_down', 'pointer_up', 'key_down']),
+      type: z.enum(['pointer_move', 'pointer_down', 'pointer_up', 'wheel', 'key_down', 'key_up']),
       x: z.number().min(0).max(1).nullish(),
       y: z.number().min(0).max(1).nullish(),
       button: z.number().int().min(0).max(2).nullish(),
       key: z.string().min(1).max(32).nullish(),
+      deltaY: z.number().min(-10_000).max(10_000).nullish(),
     }).parse(args);
     const call = await requireJoinedCall(input.callId, viewerId);
     const control = call.remoteControl;
     if (control?.status !== 'active' || control.controllerId !== viewerId) throw new ValidationError('Нет разрешения на управление');
-    if (input.type.startsWith('pointer_') && (input.x == null || input.y == null)) throw new ValidationError('Не указана позиция указателя');
-    if (input.type === 'key_down' && !input.key) throw new ValidationError('Не указана клавиша');
+    if ((input.type.startsWith('pointer_') || input.type === 'wheel') && (input.x == null || input.y == null)) throw new ValidationError('Не указана позиция указателя');
+    if ((input.type === 'key_down' || input.type === 'key_up') && !input.key) throw new ValidationError('Не указана клавиша');
+    if (input.type === 'wheel' && input.deltaY == null) throw new ValidationError('Не указано направление прокрутки');
     if (await dbCallControlEvents.countDocuments({ callId: input.callId, controllerId: viewerId, createdAt: { $gt: new Date(Date.now() - 1000) } }) >= 120) throw new ValidationError('Слишком много команд управления');
-    const { insertedId } = await dbCallControlEvents.insertOneSilent({ callId: input.callId, sessionId: control.sessionId, controllerId: viewerId, targetId: control.targetId, type: input.type, x: input.x ?? null, y: input.y ?? null, button: input.button ?? null, key: input.key ?? null, createdAt: new Date() });
-    const event = { id: insertedId.toString(), type: input.type, x: input.x ?? null, y: input.y ?? null, button: input.button ?? null, key: input.key ?? null };
+    const { insertedId } = await dbCallControlEvents.insertOneSilent({ callId: input.callId, sessionId: control.sessionId, controllerId: viewerId, targetId: control.targetId, type: input.type, x: input.x ?? null, y: input.y ?? null, button: input.button ?? null, key: input.key ?? null, deltaY: input.deltaY ?? null, createdAt: new Date() });
+    const event = { id: insertedId.toString(), callId: input.callId, sessionId: control.sessionId, type: input.type, x: input.x ?? null, y: input.y ?? null, button: input.button ?? null, key: input.key ?? null, deltaY: input.deltaY ?? null };
     callControlEmitter?.(event, control.targetId);
     return { eventId: event.id };
   },
@@ -747,6 +788,7 @@ export const callMutations = {
       p.userId === viewerId ? { ...p, state: 'declined' as const, leftAt: now, lastPingAt: null } : p
     );
     await dbCalls.updateOne({ _id: call._id }, { $set: { participants } });
+    await endRemoteControlSession(call._id, [viewerId]);
 
     const stillIn = participants.filter((p) => p.state === 'joined' || p.state === 'invited');
     if (stillIn.length < 2) {
@@ -767,6 +809,8 @@ export const callMutations = {
       p.userId === viewerId ? { ...p, state: 'left' as const, leftAt: now, lastPingAt: null } : p
     );
     await dbCalls.updateOne({ _id: call._id }, { $set: { participants } });
+    // A remote-control session cannot outlive either of its two participants.
+    await endRemoteControlSession(call._id, [viewerId]);
 
     const remaining = participants.filter((p) => p.state === 'joined' || p.state === 'invited');
     if (remaining.length < 2) {

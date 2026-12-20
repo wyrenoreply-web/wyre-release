@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
+import { spawn, spawnSync, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { createHash, createHmac, randomBytes } from 'node:crypto';
 import { once } from 'node:events';
 import { createServer } from 'node:http';
@@ -33,6 +33,16 @@ let pushDeliveries = 0;
 let pushGoneRequests = 0;
 
 type JsonResponse<T> = { status: number; body: T; cookie?: string; cookies: string[] };
+
+/** Removes a throwaway test directory. Windows uses PowerShell because some hosts wrap fs.rm. */
+async function removeTempDir(dir: string) {
+  if (process.platform === 'win32') {
+    const literal = dir.replace(/'/g, "''");
+    spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', `Remove-Item -LiteralPath '${literal}' -Recurse -Force -ErrorAction SilentlyContinue`], { stdio: 'ignore' });
+    return;
+  }
+  await rm(dir, { recursive: true, force: true });
+}
 
 async function json<T>(pathname: string, body?: unknown, cookie?: string): Promise<JsonResponse<T>> {
   const response = await fetch(`${baseUrl}${pathname}`, {
@@ -1276,6 +1286,266 @@ async function run() {
     await rpc(aliceCookie, 'mutation', 'wyre.leaveCall', { callId: s6CallG.callId });
     assert.equal((await rpcError(aliceCookie, 'mutation', 'wyre.updateCallMedia', { callId: s6CallG.callId, muted: true })).status, 400, 'ended call rejects media updates');
 
+    // ===== Stage 7 block 0-1: Remote Control methods, consent, isolation, limits, session teardown =====
+    type RcCallState = {
+      callId: string;
+      status: string;
+      remoteControlCode: string;
+      remoteControl: {
+        sessionId: string; status: string; controllerId: string; targetId: string;
+        isController: boolean; isTarget: boolean; controllerName: string; targetName: string;
+      } | null;
+      participants: { userId: string; state: string }[];
+    };
+    type RcEvent = {
+      id?: string; callId?: string; sessionId?: string; type: string;
+      x?: number | null; y?: number | null; button?: number | null; key?: string | null; deltaY?: number | null;
+    };
+    const rcCalls = mongoClient.db(dbName).collection('wyreCalls');
+    const rcEvents = mongoClient.db(dbName).collection('wyreCallControlEvents');
+    const rcStartGroupCall = async () => {
+      const started = await rpc<{ callId: string }>(aliceCookie, 'mutation', 'wyre.startCall', { chatId: s6Group.chatId, kind: 'video' });
+      await rpc(bobCookie, 'mutation', 'wyre.acceptCall', { callId: started.callId });
+      await rpc(charlieCookie, 'mutation', 'wyre.acceptCall', { callId: started.callId });
+      return started.callId;
+    };
+    const rcLeaveAll = async (callId: string) => {
+      for (const cookie of [bobCookie, charlieCookie, aliceCookie]) await rpc(cookie, 'mutation', 'wyre.leaveCall', { callId });
+    };
+
+    // A. Code request, consent, rights, event schema, socket payload with callId/sessionId, stop and repeat.
+    const rcCallA = await rcStartGroupCall();
+    const rcAliceState = await rpc<RcCallState>(aliceCookie, 'query', 'wyre.callState');
+    const rcBobState = await rpc<RcCallState>(bobCookie, 'query', 'wyre.callState');
+    const rcCharlieState = await rpc<RcCallState>(charlieCookie, 'query', 'wyre.callState');
+    assert.equal(rcAliceState.callId, rcCallA);
+    assert.match(rcCharlieState.remoteControlCode, /^\d{8}$/);
+    assert.notEqual(rcAliceState.remoteControlCode, rcCharlieState.remoteControlCode);
+    assert.equal(rcAliceState.remoteControl, null);
+    // A code from another call must not work here; malformed codes and non-members are rejected.
+    const rcForeignCall = await rpc<{ callId: string }>(aliceCookie, 'mutation', 'wyre.startCall', { chatId, kind: 'audio' });
+    await rpc(bobCookie, 'mutation', 'wyre.acceptCall', { callId: rcForeignCall.callId });
+    const rcForeignCode = (await rpc<RcCallState>(bobCookie, 'query', 'wyre.callState')).remoteControlCode;
+    assert.equal((await rpcError(aliceCookie, 'mutation', 'wyre.requestRemoteControl', { callId: rcCallA, code: rcForeignCode })).status, 400);
+    await rpc(bobCookie, 'mutation', 'wyre.leaveCall', { callId: rcForeignCall.callId });
+    await rpc(aliceCookie, 'mutation', 'wyre.leaveCall', { callId: rcForeignCall.callId });
+    for (const badCode of ['123', '1234567a', '123456789', '', null]) {
+      assert.equal((await rpcError(aliceCookie, 'mutation', 'wyre.requestRemoteControl', { callId: rcCallA, code: badCode })).status, 400);
+    }
+    const rcWrongCode = await rpcError(aliceCookie, 'mutation', 'wyre.requestRemoteControl', { callId: rcCallA, code: rcAliceState.remoteControlCode });
+    assert.equal(rcWrongCode.status, 400);
+    assert.equal(rcWrongCode.body.error?.message, 'Код участника не найден');
+    assert.equal((await rpcError(s6DecoyCookie, 'mutation', 'wyre.requestRemoteControl', { callId: rcCallA, code: rcCharlieState.remoteControlCode })).status, 400);
+    assert.equal((await rpcError('', 'mutation', 'wyre.requestRemoteControl', { callId: rcCallA, code: rcCharlieState.remoteControlCode })).status, 401);
+
+    assert.deepEqual(await rpc(aliceCookie, 'mutation', 'wyre.requestRemoteControl', { callId: rcCallA, code: rcCharlieState.remoteControlCode }), { requested: true });
+    const rcPendingAlice = await rpc<RcCallState>(aliceCookie, 'query', 'wyre.callState');
+    const rcPendingCharlie = await rpc<RcCallState>(charlieCookie, 'query', 'wyre.callState');
+    const rcPendingBob = await rpc<RcCallState>(bobCookie, 'query', 'wyre.callState');
+    assert.equal(rcPendingAlice.remoteControl?.status, 'pending');
+    assert.equal(rcPendingAlice.remoteControl?.isController, true);
+    assert.equal(rcPendingAlice.remoteControl?.isTarget, false);
+    assert.equal(rcPendingAlice.remoteControl?.targetId, s6CharlieId);
+    assert.equal(rcPendingAlice.remoteControl?.controllerId, s6AliceId);
+    assert.equal(rcPendingAlice.remoteControl?.targetName, 'Чарли');
+    assert.equal(rcPendingAlice.remoteControl?.controllerName, 'Алиса');
+    assert.equal(rcPendingCharlie.remoteControl?.status, 'pending');
+    assert.equal(rcPendingCharlie.remoteControl?.isTarget, true);
+    assert.equal(rcPendingCharlie.remoteControl?.controllerName, 'Алиса');
+    assert.equal(rcPendingBob.remoteControl?.status, 'pending');
+    assert.equal(rcPendingBob.remoteControl?.isController, false);
+    assert.equal(rcPendingBob.remoteControl?.isTarget, false);
+    const rcSessionId = rcPendingAlice.remoteControl!.sessionId;
+    assert.ok(rcSessionId);
+    const rcDuplicate = await rpcError(aliceCookie, 'mutation', 'wyre.requestRemoteControl', { callId: rcCallA, code: rcCharlieState.remoteControlCode });
+    assert.equal(rcDuplicate.status, 400);
+    assert.equal(rcDuplicate.body.error?.message, 'В звонке уже есть запрос управления');
+    assert.equal((await rpcError(aliceCookie, 'mutation', 'wyre.respondRemoteControl', { callId: rcCallA, accept: true })).status, 400);
+    assert.equal((await rpcError(bobCookie, 'mutation', 'wyre.respondRemoteControl', { callId: rcCallA, accept: true })).status, 400);
+    assert.equal((await rpcError(charlieCookie, 'mutation', 'wyre.sendRemoteControlEvent', { callId: rcCallA, type: 'pointer_move', x: 0.1, y: 0.2 })).status, 400);
+    assert.equal((await rpcError(charlieCookie, 'query', 'wyre.remoteControlEvents', { callId: rcCallA })).status, 400);
+    assert.deepEqual(await rpc(charlieCookie, 'mutation', 'wyre.respondRemoteControl', { callId: rcCallA, accept: true }), { status: 'active' });
+    assert.equal((await rpcError(charlieCookie, 'mutation', 'wyre.respondRemoteControl', { callId: rcCallA, accept: true })).status, 400);
+    assert.equal((await rpcError(charlieCookie, 'mutation', 'wyre.sendRemoteControlEvent', { callId: rcCallA, type: 'pointer_move', x: 0.1, y: 0.2 })).status, 400);
+    assert.equal((await rpcError(bobCookie, 'mutation', 'wyre.sendRemoteControlEvent', { callId: rcCallA, type: 'pointer_move', x: 0.1, y: 0.2 })).status, 400);
+    assert.equal((await rpcError(aliceCookie, 'query', 'wyre.remoteControlEvents', { callId: rcCallA })).status, 400);
+    assert.equal((await rpcError(bobCookie, 'query', 'wyre.remoteControlEvents', { callId: rcCallA })).status, 400);
+    assert.equal((await rpcError(bobCookie, 'mutation', 'wyre.stopRemoteControl', { callId: rcCallA })).status, 400);
+
+    // New event types and their validation.
+    for (const invalid of [
+      { type: 'wheel', x: 0.5, y: 0.5 },
+      { type: 'wheel', deltaY: 120 },
+      { type: 'wheel', x: 2, y: 0.5, deltaY: 120 },
+      { type: 'key_up' },
+      { type: 'key_down', key: 'x'.repeat(33) },
+      { type: 'pointer_move', x: 0.1 },
+      { type: 'pointer_move', x: 0.1, y: 1.1 },
+      { type: 'double_click', x: 0.1, y: 0.2 },
+    ]) {
+      assert.equal((await rpcError(aliceCookie, 'mutation', 'wyre.sendRemoteControlEvent', { callId: rcCallA, ...invalid })).status, 400, JSON.stringify(invalid));
+    }
+
+    const rcSocket = io(baseUrl, {
+      extraHeaders: { Cookie: charlieCookie },
+      rejectUnauthorized: false,
+      transports: ['websocket'],
+    });
+    await new Promise<void>((resolve, reject) => {
+      rcSocket.once('connect', resolve);
+      rcSocket.once('connect_error', reject);
+    });
+    const rcSocketEvents: RcEvent[] = [];
+    rcSocket.on('wyre:call-control', (payload: RcEvent) => rcSocketEvents.push(payload));
+    const rcSentEvents: RcEvent[] = [
+      { type: 'pointer_move', x: 0.25, y: 0.4 },
+      { type: 'pointer_down', x: 0.25, y: 0.4, button: 0 },
+      { type: 'pointer_up', x: 0.25, y: 0.4, button: 0 },
+      { type: 'wheel', x: 0.25, y: 0.4, deltaY: -120 },
+      { type: 'key_down', key: 'A' },
+      { type: 'key_up', key: 'A' },
+    ];
+    for (const event of rcSentEvents) {
+      const sent = await rpc<{ eventId: string }>(aliceCookie, 'mutation', 'wyre.sendRemoteControlEvent', { callId: rcCallA, ...event });
+      assert.ok(sent.eventId);
+    }
+    for (let attempt = 0; attempt < 40 && rcSocketEvents.length < rcSentEvents.length; attempt += 1) await delay(50);
+    assert.equal(rcSocketEvents.length, rcSentEvents.length, 'target receives every control event over the socket');
+    for (const [index, event] of rcSocketEvents.entries()) {
+      assert.ok(event.id);
+      assert.equal(event.callId, rcCallA, 'socket payload carries callId');
+      assert.equal(event.sessionId, rcSessionId, 'socket payload carries sessionId');
+      assert.equal(event.type, rcSentEvents[index].type);
+    }
+    assert.equal(rcSocketEvents[3].deltaY, -120);
+    assert.equal(rcSocketEvents[4].key, 'A');
+    assert.equal(rcSocketEvents[5].key, 'A');
+    rcSocket.close();
+
+    const rcQueued = await rpc<RcEvent[]>(charlieCookie, 'query', 'wyre.remoteControlEvents', { callId: rcCallA });
+    assert.equal(rcQueued.length, rcSentEvents.length);
+    assert.equal(rcQueued[3].type, 'wheel');
+    assert.equal(rcQueued[3].deltaY, -120);
+    assert.equal(rcQueued[4].type, 'key_down');
+    assert.equal(rcQueued[5].type, 'key_up');
+    assert.equal(rcQueued[5].key, 'A');
+    assert.deepEqual(await rpc(aliceCookie, 'mutation', 'wyre.stopRemoteControl', { callId: rcCallA }), { stopped: true });
+    assert.equal(await rcEvents.countDocuments({ callId: rcCallA }), 0, 'stop removes queued events');
+    assert.equal((await rpcError(aliceCookie, 'mutation', 'wyre.stopRemoteControl', { callId: rcCallA })).status, 400);
+    assert.equal((await rpcError(aliceCookie, 'mutation', 'wyre.sendRemoteControlEvent', { callId: rcCallA, type: 'pointer_move', x: 0.1, y: 0.2 })).status, 400);
+    assert.equal((await rpcError(charlieCookie, 'query', 'wyre.remoteControlEvents', { callId: rcCallA })).status, 400);
+    const rcEndedState = await rpc<RcCallState>(aliceCookie, 'query', 'wyre.callState');
+    assert.equal(rcEndedState.remoteControl?.status, 'ended');
+    assert.ok(rcEndedState.remoteControl?.sessionId);
+
+    // Repeat request after stop creates a fresh session; decline ends it; a new request is allowed.
+    assert.deepEqual(await rpc(aliceCookie, 'mutation', 'wyre.requestRemoteControl', { callId: rcCallA, code: rcCharlieState.remoteControlCode }), { requested: true });
+    const rcSecond = await rpc<RcCallState>(charlieCookie, 'query', 'wyre.callState');
+    assert.equal(rcSecond.remoteControl?.status, 'pending');
+    assert.notEqual(rcSecond.remoteControl?.sessionId, rcSessionId);
+    assert.deepEqual(await rpc(charlieCookie, 'mutation', 'wyre.respondRemoteControl', { callId: rcCallA, accept: true }), { status: 'active' });
+    await rpc(aliceCookie, 'mutation', 'wyre.sendRemoteControlEvent', { callId: rcCallA, type: 'pointer_move', x: 0.5, y: 0.5 });
+    assert.deepEqual(await rpc(charlieCookie, 'mutation', 'wyre.stopRemoteControl', { callId: rcCallA }), { stopped: true });
+    assert.equal(await rcEvents.countDocuments({ callId: rcCallA }), 0);
+    assert.deepEqual(await rpc(aliceCookie, 'mutation', 'wyre.requestRemoteControl', { callId: rcCallA, code: rcCharlieState.remoteControlCode }), { requested: true });
+    assert.deepEqual(await rpc(charlieCookie, 'mutation', 'wyre.respondRemoteControl', { callId: rcCallA, accept: false }), { status: 'declined' });
+    assert.equal((await rpc<RcCallState>(aliceCookie, 'query', 'wyre.callState')).remoteControl?.status, 'declined');
+    assert.equal((await rpcError(aliceCookie, 'mutation', 'wyre.sendRemoteControlEvent', { callId: rcCallA, type: 'pointer_move', x: 0.1, y: 0.2 })).status, 400);
+    // A pending request dies with the target leaving the call, even while the call itself continues.
+    assert.deepEqual(await rpc(aliceCookie, 'mutation', 'wyre.requestRemoteControl', { callId: rcCallA, code: rcCharlieState.remoteControlCode }), { requested: true });
+    const rcPendingSession = (await rpc<RcCallState>(aliceCookie, 'query', 'wyre.callState')).remoteControl!.sessionId;
+    await rcEvents.insertOne({ callId: rcCallA, sessionId: rcPendingSession, controllerId: s6AliceId, targetId: s6CharlieId, type: 'pointer_move', x: 0.1, y: 0.1, button: null, key: null, createdAt: new Date() });
+    await rpc(charlieCookie, 'mutation', 'wyre.leaveCall', { callId: rcCallA });
+    let rcDoc = await rcCalls.findOne({ _id: new ObjectId(rcCallA) });
+    assert.equal(rcDoc?.status, 'active');
+    assert.equal(rcDoc?.remoteControl?.status, 'ended');
+    assert.ok(rcDoc?.remoteControl?.endedAt);
+    assert.equal(await rcEvents.countDocuments({ callId: rcCallA }), 0, 'leaving target drops session events');
+    const rcAfterTargetLeft = await rpc<RcCallState>(aliceCookie, 'query', 'wyre.callState');
+    assert.equal(rcAfterTargetLeft.remoteControl?.status, 'ended');
+    assert.equal(rcAfterTargetLeft.participants.find((p) => p.userId === s6CharlieId)?.state, 'left');
+    await rpc(bobCookie, 'mutation', 'wyre.leaveCall', { callId: rcCallA });
+    await rpc(aliceCookie, 'mutation', 'wyre.leaveCall', { callId: rcCallA });
+
+    // B. Rate limit: 120 events per rolling second per controller, then rejection; window resets.
+    // 119 recent events are seeded so the exact boundary is deterministic regardless of HTTP latency:
+    // the 120th event passes, the 121st is rejected, and an aged-out window accepts again.
+    const rcCallB = await rcStartGroupCall();
+    const rcCodeB = (await rpc<RcCallState>(charlieCookie, 'query', 'wyre.callState')).remoteControlCode;
+    await rpc(aliceCookie, 'mutation', 'wyre.requestRemoteControl', { callId: rcCallB, code: rcCodeB });
+    await rpc(charlieCookie, 'mutation', 'wyre.respondRemoteControl', { callId: rcCallB, accept: true });
+    const rcSessionB = (await rpc<RcCallState>(aliceCookie, 'query', 'wyre.callState')).remoteControl!.sessionId;
+    await rcEvents.insertMany(Array.from({ length: 119 }, () => ({
+      callId: rcCallB, sessionId: rcSessionB, controllerId: s6AliceId, targetId: s6CharlieId,
+      type: 'pointer_move', x: 0.5, y: 0.5, button: null, key: null, createdAt: new Date(),
+    })));
+    const rcEvent120 = await rpc<{ eventId: string }>(aliceCookie, 'mutation', 'wyre.sendRemoteControlEvent', { callId: rcCallB, type: 'pointer_move', x: 0.5, y: 0.5 });
+    assert.ok(rcEvent120.eventId, 'the 120th event in the window is allowed');
+    const rcRateLimited = await rpcError(aliceCookie, 'mutation', 'wyre.sendRemoteControlEvent', { callId: rcCallB, type: 'pointer_move', x: 0.5, y: 0.5 });
+    assert.equal(rcRateLimited.status, 400);
+    assert.equal(rcRateLimited.body.error?.message, 'Слишком много команд управления');
+    assert.equal(await rcEvents.countDocuments({ callId: rcCallB }), 120);
+    // After the one-second window passes, the controller may send again.
+    await rcEvents.updateMany({ callId: rcCallB }, { $set: { createdAt: new Date(Date.now() - 5000) } });
+    await rpc(aliceCookie, 'mutation', 'wyre.sendRemoteControlEvent', { callId: rcCallB, type: 'pointer_move', x: 0.5, y: 0.5 });
+    assert.deepEqual(await rpc(aliceCookie, 'mutation', 'wyre.stopRemoteControl', { callId: rcCallB }), { stopped: true });
+    await rcLeaveAll(rcCallB);
+
+    // C. Controller leaving ends the session and clears events while the group call continues.
+    const rcCallC = await rcStartGroupCall();
+    const rcCodeC = (await rpc<RcCallState>(charlieCookie, 'query', 'wyre.callState')).remoteControlCode;
+    await rpc(aliceCookie, 'mutation', 'wyre.requestRemoteControl', { callId: rcCallC, code: rcCodeC });
+    await rpc(charlieCookie, 'mutation', 'wyre.respondRemoteControl', { callId: rcCallC, accept: true });
+    await rpc(aliceCookie, 'mutation', 'wyre.sendRemoteControlEvent', { callId: rcCallC, type: 'pointer_move', x: 0.3, y: 0.3 });
+    await rpc(aliceCookie, 'mutation', 'wyre.leaveCall', { callId: rcCallC });
+    rcDoc = await rcCalls.findOne({ _id: new ObjectId(rcCallC) });
+    assert.equal(rcDoc?.status, 'active');
+    assert.equal(rcDoc?.remoteControl?.status, 'ended');
+    assert.equal(await rcEvents.countDocuments({ callId: rcCallC }), 0, 'leaving controller drops session events');
+    assert.equal((await rpcError(charlieCookie, 'query', 'wyre.remoteControlEvents', { callId: rcCallC })).status, 400);
+    const rcAfterControllerLeft = await rpc<RcCallState>(charlieCookie, 'query', 'wyre.callState');
+    assert.equal(rcAfterControllerLeft.remoteControl?.status, 'ended');
+    await rpc(bobCookie, 'mutation', 'wyre.leaveCall', { callId: rcCallC });
+    await rpc(charlieCookie, 'mutation', 'wyre.leaveCall', { callId: rcCallC });
+
+    // D. A stale target (crashed tab, no pings) ends the session while the call survives.
+    const rcCallD = await rcStartGroupCall();
+    const rcCodeD = (await rpc<RcCallState>(charlieCookie, 'query', 'wyre.callState')).remoteControlCode;
+    await rpc(aliceCookie, 'mutation', 'wyre.requestRemoteControl', { callId: rcCallD, code: rcCodeD });
+    await rpc(charlieCookie, 'mutation', 'wyre.respondRemoteControl', { callId: rcCallD, accept: true });
+    await rpc(aliceCookie, 'mutation', 'wyre.sendRemoteControlEvent', { callId: rcCallD, type: 'pointer_move', x: 0.3, y: 0.3 });
+    await rcCalls.updateOne(
+      { _id: new ObjectId(rcCallD) },
+      { $set: { 'participants.$[stale].lastPingAt': new Date(Date.now() - 60_000) } },
+      { arrayFilters: [{ 'stale.userId': s6CharlieId }] },
+    );
+    const rcReaped = await rpc<RcCallState>(aliceCookie, 'query', 'wyre.callState');
+    assert.equal(rcReaped.callId, rcCallD);
+    assert.equal(rcReaped.participants.find((p) => p.userId === s6CharlieId)?.state, 'left');
+    assert.equal(rcReaped.remoteControl?.status, 'ended');
+    rcDoc = await rcCalls.findOne({ _id: new ObjectId(rcCallD) });
+    assert.equal(rcDoc?.status, 'active');
+    assert.equal(rcDoc?.remoteControl?.status, 'ended');
+    assert.equal(await rcEvents.countDocuments({ callId: rcCallD }), 0, 'stale target drops session events');
+    assert.equal((await rpcError(aliceCookie, 'mutation', 'wyre.sendRemoteControlEvent', { callId: rcCallD, type: 'pointer_move', x: 0.3, y: 0.3 })).status, 400);
+    await rpc(bobCookie, 'mutation', 'wyre.leaveCall', { callId: rcCallD });
+    await rpc(aliceCookie, 'mutation', 'wyre.leaveCall', { callId: rcCallD });
+
+    // E. Hanging up the last pair ends the call and its session, with events cleared.
+    const rcCallE = await rpc<{ callId: string }>(aliceCookie, 'mutation', 'wyre.startCall', { chatId, kind: 'video' });
+    await rpc(bobCookie, 'mutation', 'wyre.acceptCall', { callId: rcCallE.callId });
+    const rcCodeE = (await rpc<RcCallState>(bobCookie, 'query', 'wyre.callState')).remoteControlCode;
+    await rpc(aliceCookie, 'mutation', 'wyre.requestRemoteControl', { callId: rcCallE.callId, code: rcCodeE });
+    await rpc(bobCookie, 'mutation', 'wyre.respondRemoteControl', { callId: rcCallE.callId, accept: true });
+    await rpc(aliceCookie, 'mutation', 'wyre.sendRemoteControlEvent', { callId: rcCallE.callId, type: 'pointer_move', x: 0.4, y: 0.4 });
+    await rpc(bobCookie, 'mutation', 'wyre.leaveCall', { callId: rcCallE.callId });
+    rcDoc = await rcCalls.findOne({ _id: new ObjectId(rcCallE.callId) });
+    assert.equal(rcDoc?.status, 'ended');
+    assert.equal(rcDoc?.endReason, 'hangup');
+    assert.equal(rcDoc?.remoteControl?.status, 'ended');
+    assert.equal(await rcEvents.countDocuments({ callId: rcCallE.callId }), 0, 'ended call drops session events');
+    await rpc(aliceCookie, 'mutation', 'wyre.leaveCall', { callId: rcCallE.callId });
+
     const channel = await rpc<{ channelId: string }>(aliceCookie, 'mutation', 'wyre.createChannel', { title: 'Новости Wyre', description: 'Тестовый канал' });
     const discovered = await rpc<{ id: string; subscribed: boolean }[]>(bobCookie, 'query', 'wyre.discoverChannels', { query: 'Новости' });
     assert.equal(discovered[0]?.id, channel.channelId);
@@ -2163,9 +2433,9 @@ async function run() {
     await mongo.stop();
     await new Promise<void>((resolve) => transcriptionServer.close(() => resolve()));
     await new Promise<void>((resolve) => pushServer.close(() => resolve()));
-    await rm(uploadDir, { recursive: true, force: true });
-    await rm(embeddedDataDir, { recursive: true, force: true });
-    await rm(tlsDir, { recursive: true, force: true });
+    await removeTempDir(uploadDir);
+    await removeTempDir(embeddedDataDir);
+    await removeTempDir(tlsDir);
   }
 }
 

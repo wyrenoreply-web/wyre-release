@@ -215,11 +215,12 @@ export interface CallControlEventDocument {
   sessionId: string;
   controllerId: string;
   targetId: string;
-  type: 'pointer_move' | 'pointer_down' | 'pointer_up' | 'key_down';
+  type: 'pointer_move' | 'pointer_down' | 'pointer_up' | 'wheel' | 'key_down' | 'key_up';
   x: number | null;
   y: number | null;
   button: number | null;
   key: string | null;
+  deltaY?: number | null;
   createdAt: Date;
 }
 
