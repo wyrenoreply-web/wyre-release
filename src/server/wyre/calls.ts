@@ -9,7 +9,7 @@ import type { UserInfo } from '../core/types';
 
 import { WYRE_AI_SERVICE_USER_ID, WYRE_SERVICE_USER_ID, dbCallControlEvents, dbCallInvites, dbCalls, dbCallSignals, dbChats, dbProfiles } from './db';
 import { sendFcmToUser } from './fcm';
-import { initialsFrom, paletteFor, requireNotBlocked, requirePrivacyAction, requireVerifiedProfile } from './profile';
+import { avatarUrlOf, initialsFrom, paletteFor, requireNotBlocked, requirePrivacyAction, requireVerifiedProfile } from './profile';
 
 /** P2P mesh gets expensive fast — 4 participants is the hard product limit. */
 export const MAX_CALL_PARTICIPANTS = 4;
@@ -120,17 +120,27 @@ function startedAtOf(call: CallDoc): string | null {
   return times.length >= 2 ? new Date(times[1]).toISOString() : null;
 }
 
+async function loadCallProfiles(memberIds: string[]) {
+  const ids = memberIds.filter((id) => ObjectId.isValid(id)).map((id) => new ObjectId(id));
+  const profiles = ids.length ? await dbProfiles.fetch({ userId: { $in: ids } }) : [];
+  return new Map<string, ProfileDoc>(profiles.map((p) => [p.userId.toString(), p]));
+}
+
+async function loadAvatarUrls(profiles: ProfileDoc[]) {
+  const entries = await Promise.all(profiles.map(async (p) => [p.userId.toString(), await avatarUrlOf(p)] as const));
+  return new Map<string, string | null>(entries);
+}
+
 async function serializeCall(call: CallDoc, viewerId: string, viewerDeviceId?: string | null) {
-  const profiles = await dbProfiles.fetch({
-    userId: { $in: (call.memberIds ?? []).map((id) => new ObjectId(id)) },
-  });
-  const byId = new Map<string, ProfileDoc>(profiles.map((p) => [p.userId.toString(), p]));
+  const byId = await loadCallProfiles(call.memberIds ?? []);
+  const avatars = await loadAvatarUrls([...byId.values()]);
 
   const chat = ObjectId.isValid(call.chatId) ? await dbChats.findOne({ _id: new ObjectId(call.chatId) }) : null;
   const isGroup = chat?.kind === 'group';
 
   const participants = (call.participants ?? []).map((p) => {
     const profile = byId.get(p.userId);
+    const avatarUrl = avatars.get(p.userId);
     return {
       userId: p.userId,
       state: p.state,
@@ -140,6 +150,12 @@ async function serializeCall(call: CallDoc, viewerId: string, viewerDeviceId?: s
       colors: [profile?.colors?.[0] ?? '#8b5cf6', profile?.colors?.[1] ?? '#2563eb'] as [string, string],
       badge: profile?.badge ?? undefined,
       warnings: (profile?.warnings ?? []).map((warning) => ({ reason: warning.reason, date: new Date(warning.issuedAt).toLocaleDateString('ru-RU') })),
+      ...(avatarUrl ? { avatarUrl } : {}),
+      media: {
+        muted: Boolean(p.media?.muted),
+        video: Boolean(p.media?.video),
+        sharing: Boolean(p.media?.sharing),
+      },
     };
   });
 
@@ -157,6 +173,8 @@ async function serializeCall(call: CallDoc, viewerId: string, viewerDeviceId?: s
     : participants.find((p) => p.userId !== viewerId)?.name ?? 'Звонок';
 
   return {
+    /** Account id of the current viewer — used as the perfect-negotiation tiebreaker. */
+    viewerId,
     callId: call._id.toString(),
     chatId: call.chatId,
     kind: call.kind,
@@ -345,7 +363,89 @@ export const callQueries = {
 
     return { iceServers, hasTurn: Boolean(turnUrl) };
   },
+
+  /**
+   * Call history for the Calls tab: every call the viewer was a member of,
+   * newest first. Membership is the only access check — a decoy account has
+   * its own userId and therefore only ever sees calls from its own chats.
+   */
+  listCalls: async (args: unknown, { user }: { user: UserInfo | null }) => {
+    const profile = await requireVerifiedProfile(user);
+    const viewerId = profile.userId.toString();
+    const { limit } = z.object({ limit: z.number().int().min(1).max(100).default(50) }).parse(args ?? {});
+
+    const calls = await dbCalls.fetch({ memberIds: viewerId }, { sort: { createdAt: -1 }, limit });
+    if (calls.length === 0) return [];
+
+    const allMemberIds = [...new Set(calls.flatMap((call) => call.memberIds ?? []))];
+    const byId = await loadCallProfiles(allMemberIds);
+    const avatars = await loadAvatarUrls([...byId.values()]);
+    const chatObjectIds = [...new Set(calls.map((call) => call.chatId))]
+      .filter((id) => ObjectId.isValid(id))
+      .map((id) => new ObjectId(id));
+    const chats = chatObjectIds.length ? await dbChats.fetch({ _id: { $in: chatObjectIds } }) : [];
+    const chatById = new Map(chats.map((chat) => [chat._id.toString(), chat]));
+
+    return calls.map((call) => {
+      const chat = chatById.get(call.chatId);
+      const isGroup = chat?.kind === 'group';
+      const participants = (call.participants ?? []).map((p) => {
+        const prof = byId.get(p.userId);
+        const avatarUrl = avatars.get(p.userId);
+        return {
+          userId: p.userId,
+          name: prof?.name ?? 'Участник',
+          initials: prof?.initials ?? '??',
+          colors: [prof?.colors?.[0] ?? '#8b5cf6', prof?.colors?.[1] ?? '#2563eb'] as [string, string],
+          ...(avatarUrl ? { avatarUrl } : {}),
+        };
+      });
+      const mine = participantOf(call, viewerId);
+      const peer = participants.find((p) => p.userId !== viewerId);
+      const endedAt = call.endedAt ? new Date(call.endedAt) : null;
+      const joinedTimes = (call.participants ?? [])
+        .filter((p) => p.joinedAt)
+        .map((p) => new Date(p.joinedAt as Date).getTime())
+        .sort((a, b) => a - b);
+      const duration = endedAt && joinedTimes.length >= 2
+        ? Math.max(0, Math.round((endedAt.getTime() - joinedTimes[1]) / 1000))
+        : 0;
+
+      return {
+        viewerId,
+        callId: call._id.toString(),
+        chatId: call.chatId,
+        kind: call.kind,
+        group: isGroup,
+        title: isGroup ? chat?.title ?? 'Групповой звонок' : peer?.name ?? 'Звонок',
+        createdAt: new Date(call.createdAt).toISOString(),
+        endedAt: endedAt ? endedAt.toISOString() : null,
+        endReason: call.endReason ?? null,
+        duration,
+        direction: call.initiatorId === viewerId ? 'out' as const : 'in' as const,
+        missed: call.endReason === 'missed' || (call.endReason === 'declined' && mine?.state !== 'joined'),
+        participants,
+      };
+    });
+  },
 };
+
+/** Media-state updates are chatty (mute toggles, screen share) — 20 per 10s per user. */
+const MEDIA_UPDATE_WINDOW_MS = 10_000;
+const MEDIA_UPDATE_LIMIT = 20;
+const mediaUpdateStamps = new Map<string, number[]>();
+function mediaUpdateRateLimited(userId: string) {
+  const now = Date.now();
+  const stamps = (mediaUpdateStamps.get(userId) ?? []).filter((stamp) => now - stamp < MEDIA_UPDATE_WINDOW_MS);
+  if (stamps.length >= MEDIA_UPDATE_LIMIT) {
+    mediaUpdateStamps.set(userId, stamps);
+    return true;
+  }
+  stamps.push(now);
+  mediaUpdateStamps.set(userId, stamps);
+  if (mediaUpdateStamps.size > 10_000) mediaUpdateStamps.clear();
+  return false;
+}
 
 export const callMutations = {
   requestRemoteControl: async (args: unknown, { user }: { user: UserInfo | null }) => {
@@ -504,9 +604,27 @@ export const callMutations = {
       { sort: { createdAt: -1 }, limit: 1 }
     );
     const deviceId = await sessionDeviceId(sessionTokenHash);
-    if (existing && (await reapIfDead(existing))) {
-      await markParticipantJoined(existing._id, viewerId, new Date(), deviceId);
-      return { callId: existing._id.toString() };
+    if (existing) {
+      const alive = await reapIfDead(existing);
+      if (alive) {
+        const mine = participantOf(alive, viewerId);
+        // Already in this call (double click, second tab): hand back the same
+        // call without touching its state or ringing anyone again.
+        if (mine?.state === 'joined') return { callId: alive._id.toString() };
+        if (mine?.state === 'left' || mine?.state === 'declined') {
+          throw new ValidationError('Звонок уже завершён или вы уже вышли из него');
+        }
+        try {
+          await markParticipantJoined(alive._id, viewerId, new Date(), deviceId);
+        } catch (error) {
+          const fresh = await dbCalls.findOne({ _id: alive._id });
+          if (fresh && fresh.status !== 'ended' && participantOf(fresh, viewerId)?.state === 'joined') {
+            return { callId: alive._id.toString() };
+          }
+          throw error;
+        }
+        return { callId: alive._id.toString() };
+      }
     }
 
     const now = new Date();
@@ -552,7 +670,11 @@ export const callMutations = {
     const { callId } = z.object({ callId: z.string() }).parse(args);
     const call = await requireCallMembership(callId, viewerId);
     if (call.status === 'ended') throw new ValidationError('Звонок уже завершён');
-    if (participantOf(call, viewerId)?.state !== 'invited') throw new ValidationError('Звонок уже обработан');
+    const mine = participantOf(call, viewerId);
+    // Accepting is idempotent: a repeated click or a second device that
+    // already got the call joined must succeed instead of erroring out.
+    if (mine?.state === 'joined') return { ok: true };
+    if (mine?.state !== 'invited') throw new ValidationError('Звонок уже завершён или вы уже вышли из него');
 
     const joined = joinedIds(call);
     if (!joined.includes(viewerId) && joined.length >= MAX_CALL_PARTICIPANTS) {
@@ -560,8 +682,58 @@ export const callMutations = {
     }
 
     const now = new Date();
-    await markParticipantJoined(call._id, viewerId, now, await sessionDeviceId(sessionTokenHash));
+    try {
+      await markParticipantJoined(call._id, viewerId, now, await sessionDeviceId(sessionTokenHash));
+    } catch (error) {
+      // Lost a race with a parallel accept: re-read the call and treat an
+      // already joined participant as success. Ended / left / declined stay errors.
+      const fresh = await dbCalls.findOne({ _id: call._id });
+      if (fresh) {
+        if (fresh.status === 'ended') throw new ValidationError('Звонок уже завершён');
+        const freshMine = participantOf(fresh, viewerId);
+        if (freshMine?.state === 'joined') return { ok: true };
+        if (freshMine?.state === 'left' || freshMine?.state === 'declined') {
+          throw new ValidationError('Звонок уже завершён или вы уже вышли из него');
+        }
+      }
+      throw error;
+    }
     return { ok: true };
+  },
+
+  /**
+   * Participant media state (mute / camera / screen share). Only joined
+   * members of a live call may update it; the write is non-silent so every
+   * client refetches callState and sees the badges update.
+   */
+  updateCallMedia: async (args: unknown, { user }: { user: UserInfo | null }) => {
+    const profile = await requireVerifiedProfile(user);
+    const viewerId = profile.userId.toString();
+    const input = z.object({
+      callId: z.string(),
+      muted: z.boolean().optional(),
+      video: z.boolean().optional(),
+      sharing: z.boolean().optional(),
+    }).parse(args);
+    const call = await requireCallMembership(input.callId, viewerId);
+    if (call.status === 'ended') throw new ValidationError('Звонок уже завершён');
+    const mine = participantOf(call, viewerId);
+    if (mine?.state !== 'joined') throw new ValidationError('Сначала подключитесь к звонку');
+    if (mediaUpdateRateLimited(viewerId)) throw new ValidationError('Слишком частые обновления медиасостояния');
+
+    const current = { muted: false, video: false, sharing: false, ...(mine.media ?? {}) };
+    const next = {
+      muted: input.muted ?? current.muted,
+      video: input.video ?? current.video,
+      sharing: input.sharing ?? current.sharing,
+    };
+    const result = await dbCalls.updateOne(
+      { _id: call._id, status: { $in: ['ringing', 'active'] }, participants: { $elemMatch: { userId: viewerId, state: 'joined' } } },
+      { $set: { 'participants.$[self].media': next } },
+      { arrayFilters: [{ 'self.userId': viewerId }] },
+    );
+    if (!result.matchedCount) throw new ValidationError('Звонок уже завершён или вы уже вышли из него');
+    return { ok: true, media: next };
   },
 
   declineCall: async (args: unknown, { user }: { user: UserInfo | null }) => {

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
-import { createHmac } from 'node:crypto';
+import { createHash, createHmac, randomBytes } from 'node:crypto';
 import { once } from 'node:events';
 import { createServer } from 'node:http';
 import { createServer as createHttpsServer } from 'node:https';
@@ -871,18 +871,14 @@ async function run() {
     assert.equal(invitedState.group, true);
     assert.equal(invitedState.myState, 'invited');
     await rpc(charlieCookie, 'mutation', 'wyre.acceptCall', { callId: inviteCall.callId });
-    // KNOWN ISSUE: repeated concurrent accepts currently return 400 "Звонок уже обработан"
-    // due to pre-existing call state logic (unrelated to stage 2). Keep the check non-fatal
-    // so the rest of the integration suite runs, while still verifying no participant is dropped.
-    const repeatedAccepts = await Promise.allSettled([
-      rpc(charlieCookie, 'mutation', 'wyre.acceptCall', { callId: inviteCall.callId }),
-      rpc(charlieCookie, 'mutation', 'wyre.acceptCall', { callId: inviteCall.callId }),
+    // Accept is idempotent: repeated and parallel accepts both succeed and the
+    // participant stays joined exactly once.
+    const repeatedAccepts = await Promise.all([
+      rpc<{ ok: boolean }>(charlieCookie, 'mutation', 'wyre.acceptCall', { callId: inviteCall.callId }),
+      rpc<{ ok: boolean }>(charlieCookie, 'mutation', 'wyre.acceptCall', { callId: inviteCall.callId }),
     ]);
-    for (const res of repeatedAccepts) {
-      if (res.status === 'rejected') {
-        console.warn('[known issue] wyre.acceptCall repeated concurrent accept failed:', (res.reason as Error)?.message ?? res.reason);
-      }
-    }
+    assert.deepEqual(repeatedAccepts, [{ ok: true }, { ok: true }]);
+    assert.deepEqual(await rpc<{ ok: boolean }>(charlieCookie, 'mutation', 'wyre.acceptCall', { callId: inviteCall.callId }), { ok: true });
     const joinedState = await rpc<{ participants: { userId: string; state: string }[] }>(aliceCookie, 'query', 'wyre.callState');
     assert.equal(joinedState.participants.filter((participant) => participant.state === 'joined').length, 2);
     const aliceControlState = await rpc<{ remoteControlCode: string }>(aliceCookie, 'query', 'wyre.callState');
@@ -912,6 +908,373 @@ async function run() {
     await rpc(charlieCookie, 'mutation', 'wyre.leaveCall', { callId: inviteCall.callId });
     await rpc(aliceCookie, 'mutation', 'wyre.leaveCall', { callId: inviteCall.callId });
     assert.equal((await rpcError(charlieCookie, 'mutation', 'wyre.joinCallInvite', { token: activeToken })).status, 400);
+
+    // ===== Stage 6 block 0: idempotent accept/start, callState extras, call history, media sync =====
+    const s6AliceId = peopleForBob[0].userId;
+    const s6BobId = peopleForAlice[0].userId;
+    const s6CharlieId = (await rpc<{ userId: string }[]>(aliceCookie, 'query', 'wyre.searchPeople', { query: 'charlie' }))[0].userId;
+    assert.ok(s6AliceId && s6BobId && s6CharlieId);
+    // Group calls require the caller to be allowed to call every member (default "contacts").
+    await rpc(aliceCookie, 'mutation', 'wyre.openDirectChat', { peerId: s6CharlieId });
+    const s6Group = await rpc<{ chatId: string }>(aliceCookie, 'mutation', 'wyre.createGroup', {
+      title: 'Звонок-группа', memberIds: [s6BobId, s6CharlieId],
+    });
+
+    type S6Media = { muted: boolean; video: boolean; sharing: boolean };
+    type S6CallState = {
+      viewerId: string; callId: string; status: string; myState: string; peers: string[];
+      participants: { userId: string; state: string; avatarUrl?: string; media: S6Media; email?: string; phone?: string }[];
+      email?: string; phone?: string;
+    };
+    type S6HistoryCall = {
+      viewerId: string; callId: string; chatId: string; kind: string; group: boolean; title: string; createdAt: string; endedAt: string | null;
+      endReason: string | null; duration: number; direction: string; missed: boolean;
+      participants: { userId: string; name: string; initials: string; colors: string[]; avatarUrl?: string }[];
+    };
+
+    // 1. acceptCall is idempotent: repeated, parallel and after a won race.
+    const s6CallA = await rpc<{ callId: string }>(aliceCookie, 'mutation', 'wyre.startCall', { chatId, kind: 'audio' });
+    const s6BobIncoming = await rpc<S6CallState>(bobCookie, 'query', 'wyre.callState');
+    assert.equal(s6BobIncoming.callId, s6CallA.callId);
+    assert.equal(s6BobIncoming.myState, 'invited');
+    assert.equal(s6BobIncoming.viewerId, s6BobId);
+    assert.ok(s6BobIncoming.participants.find((p) => p.userId === s6AliceId)?.avatarUrl?.startsWith('/api/files?'), 'callState exposes participant avatarUrl');
+    assert.equal(s6BobIncoming.participants.find((p) => p.userId === s6BobId)?.avatarUrl, undefined, 'no avatarUrl when the profile has no avatar');
+    for (const participant of s6BobIncoming.participants) {
+      assert.equal('email' in participant, false);
+      assert.equal('phone' in participant, false);
+      assert.deepEqual(participant.media, { muted: false, video: false, sharing: false });
+    }
+    assert.equal('email' in s6BobIncoming, false);
+    assert.equal('phone' in s6BobIncoming, false);
+    const s6AliceState = await rpc<S6CallState>(aliceCookie, 'query', 'wyre.callState');
+    assert.equal(s6AliceState.viewerId, s6AliceId);
+    assert.equal(s6AliceState.myState, 'joined');
+    assert.equal(s6AliceState.status, 'ringing');
+
+    assert.deepEqual(await rpc(bobCookie, 'mutation', 'wyre.acceptCall', { callId: s6CallA.callId }), { ok: true });
+    assert.deepEqual(await rpc(bobCookie, 'mutation', 'wyre.acceptCall', { callId: s6CallA.callId }), { ok: true });
+    assert.deepEqual(await Promise.all([
+      rpc(bobCookie, 'mutation', 'wyre.acceptCall', { callId: s6CallA.callId }),
+      rpc(bobCookie, 'mutation', 'wyre.acceptCall', { callId: s6CallA.callId }),
+    ]), [{ ok: true }, { ok: true }]);
+    const s6ActiveA = await rpc<S6CallState>(aliceCookie, 'query', 'wyre.callState');
+    assert.equal(s6ActiveA.status, 'active');
+    assert.deepEqual(s6ActiveA.peers, [s6BobId]);
+    assert.equal(s6ActiveA.participants.length, 2);
+    assert.equal(s6ActiveA.participants.filter((p) => p.userId === s6BobId).length, 1);
+    assert.equal(s6ActiveA.participants.filter((p) => p.userId === s6BobId && p.state === 'joined').length, 1);
+    assert.equal(s6ActiveA.participants.filter((p) => p.userId === s6AliceId && p.state === 'joined').length, 1);
+    await rpc(bobCookie, 'mutation', 'wyre.leaveCall', { callId: s6CallA.callId });
+    await rpc(aliceCookie, 'mutation', 'wyre.leaveCall', { callId: s6CallA.callId });
+    assert.equal(await rpc(aliceCookie, 'query', 'wyre.callState'), null);
+    assert.equal((await rpcError(bobCookie, 'mutation', 'wyre.acceptCall', { callId: s6CallA.callId })).status, 400);
+
+    // Parallel accepts from a fresh invited state in a 3-person group.
+    const s6CallB = await rpc<{ callId: string }>(aliceCookie, 'mutation', 'wyre.startCall', { chatId: s6Group.chatId, kind: 'audio' });
+    assert.deepEqual(await Promise.all([
+      rpc(bobCookie, 'mutation', 'wyre.acceptCall', { callId: s6CallB.callId }),
+      rpc(bobCookie, 'mutation', 'wyre.acceptCall', { callId: s6CallB.callId }),
+      rpc(bobCookie, 'mutation', 'wyre.acceptCall', { callId: s6CallB.callId }),
+    ]), [{ ok: true }, { ok: true }, { ok: true }]);
+    assert.deepEqual(await Promise.all([
+      rpc(charlieCookie, 'mutation', 'wyre.acceptCall', { callId: s6CallB.callId }),
+      rpc(charlieCookie, 'mutation', 'wyre.acceptCall', { callId: s6CallB.callId }),
+    ]), [{ ok: true }, { ok: true }]);
+    const s6GroupState = await rpc<S6CallState>(aliceCookie, 'query', 'wyre.callState');
+    assert.equal(s6GroupState.status, 'active');
+    assert.equal(s6GroupState.participants.length, 3);
+    for (const id of [s6AliceId, s6BobId, s6CharlieId]) {
+      assert.equal(s6GroupState.participants.filter((p) => p.userId === id && p.state === 'joined').length, 1);
+    }
+    // Left participant of an ongoing call cannot accept it again.
+    await rpc(bobCookie, 'mutation', 'wyre.leaveCall', { callId: s6CallB.callId });
+    assert.equal((await rpcError(bobCookie, 'mutation', 'wyre.acceptCall', { callId: s6CallB.callId })).status, 400);
+    await rpc(charlieCookie, 'mutation', 'wyre.leaveCall', { callId: s6CallB.callId });
+    await rpc(aliceCookie, 'mutation', 'wyre.leaveCall', { callId: s6CallB.callId });
+    // Declined participant of an ongoing call cannot accept it again either.
+    const s6CallC = await rpc<{ callId: string }>(aliceCookie, 'mutation', 'wyre.startCall', { chatId: s6Group.chatId, kind: 'audio' });
+    await rpc(bobCookie, 'mutation', 'wyre.declineCall', { callId: s6CallC.callId });
+    assert.equal((await rpcError(bobCookie, 'mutation', 'wyre.acceptCall', { callId: s6CallC.callId })).status, 400);
+    await rpc(charlieCookie, 'mutation', 'wyre.acceptCall', { callId: s6CallC.callId });
+    await rpc(charlieCookie, 'mutation', 'wyre.leaveCall', { callId: s6CallC.callId });
+    await rpc(aliceCookie, 'mutation', 'wyre.leaveCall', { callId: s6CallC.callId });
+
+    // Same idempotency through the Android push-action endpoint.
+    const s6ActionToken = (await rpc<{ token: string }>(bobCookie, 'mutation', 'wyre.createPushActionToken', {})).token;
+    const s6CallPush = await rpc<{ callId: string }>(aliceCookie, 'mutation', 'wyre.startCall', { chatId, kind: 'video' });
+    const s6PushFirst = await json<{ data?: { ok: boolean } }>('/api/push-action/call', { token: s6ActionToken, callId: s6CallPush.callId, accept: true });
+    assert.equal(s6PushFirst.status, 200);
+    assert.deepEqual(s6PushFirst.body.data, { ok: true });
+    const s6PushRepeated = await Promise.all([
+      json<{ data?: { ok: boolean } }>('/api/push-action/call', { token: s6ActionToken, callId: s6CallPush.callId, accept: true }),
+      json<{ data?: { ok: boolean } }>('/api/push-action/call', { token: s6ActionToken, callId: s6CallPush.callId, accept: true }),
+    ]);
+    for (const response of s6PushRepeated) {
+      assert.equal(response.status, 200);
+      assert.deepEqual(response.body.data, { ok: true });
+    }
+    const s6PushState = await rpc<S6CallState>(aliceCookie, 'query', 'wyre.callState');
+    assert.equal(s6PushState.status, 'active');
+    assert.equal(s6PushState.participants.filter((p) => p.userId === s6BobId && p.state === 'joined').length, 1);
+    await rpc(bobCookie, 'mutation', 'wyre.leaveCall', { callId: s6CallPush.callId });
+    await rpc(aliceCookie, 'mutation', 'wyre.leaveCall', { callId: s6CallPush.callId });
+
+    // 2. startCall reuses an ongoing call for a caller who is already joined, without changes.
+    const s6CallD = await rpc<{ callId: string }>(aliceCookie, 'mutation', 'wyre.startCall', { chatId, kind: 'audio' });
+    const s6Before = await mongoClient.db(dbName).collection('wyreCalls').findOne({ _id: new ObjectId(s6CallD.callId) });
+    assert.ok(s6Before);
+    const s6Again = await rpc<{ callId: string }>(aliceCookie, 'mutation', 'wyre.startCall', { chatId, kind: 'video' });
+    assert.equal(s6Again.callId, s6CallD.callId);
+    const s6ParallelStart = await Promise.all([
+      rpc<{ callId: string }>(aliceCookie, 'mutation', 'wyre.startCall', { chatId, kind: 'audio' }),
+      rpc<{ callId: string }>(aliceCookie, 'mutation', 'wyre.startCall', { chatId, kind: 'audio' }),
+    ]);
+    assert.deepEqual(s6ParallelStart.map((result) => result.callId), [s6CallD.callId, s6CallD.callId]);
+    const s6After = await mongoClient.db(dbName).collection('wyreCalls').findOne({ _id: new ObjectId(s6CallD.callId) });
+    assert.equal(s6After?.createdAt.getTime(), s6Before.createdAt.getTime());
+    assert.equal(s6After?.kind, s6Before.kind);
+    assert.equal(s6After?.status, 'ringing');
+    assert.deepEqual(s6After?.participants, s6Before.participants);
+    assert.equal(await mongoClient.db(dbName).collection('wyreCalls').countDocuments({ chatId, status: { $in: ['ringing', 'active'] } }), 1);
+    await rpc(bobCookie, 'mutation', 'wyre.acceptCall', { callId: s6CallD.callId });
+    const s6BeforeActive = await mongoClient.db(dbName).collection('wyreCalls').findOne({ _id: new ObjectId(s6CallD.callId) });
+    const s6AgainActive = await rpc<{ callId: string }>(aliceCookie, 'mutation', 'wyre.startCall', { chatId, kind: 'audio' });
+    assert.equal(s6AgainActive.callId, s6CallD.callId);
+    const s6AfterActive = await mongoClient.db(dbName).collection('wyreCalls').findOne({ _id: new ObjectId(s6CallD.callId) });
+    assert.equal(s6AfterActive?.status, 'active');
+    assert.deepEqual(s6AfterActive?.participants, s6BeforeActive?.participants);
+    await rpc(bobCookie, 'mutation', 'wyre.leaveCall', { callId: s6CallD.callId });
+    await rpc(aliceCookie, 'mutation', 'wyre.leaveCall', { callId: s6CallD.callId });
+
+    // 3. listCalls: history with duration/direction/missed, ordering, limit validation, membership/decoy isolation.
+    const s6HistBase = Date.now() + 60_000;
+    const s6CallsCollection = mongoClient.db(dbName).collection('wyreCalls');
+
+    const s6H1 = await rpc<{ callId: string }>(aliceCookie, 'mutation', 'wyre.startCall', { chatId, kind: 'audio' });
+    await rpc(bobCookie, 'mutation', 'wyre.acceptCall', { callId: s6H1.callId });
+    await rpc(bobCookie, 'mutation', 'wyre.leaveCall', { callId: s6H1.callId });
+    await rpc(aliceCookie, 'mutation', 'wyre.leaveCall', { callId: s6H1.callId });
+    const s6T0 = new Date(s6HistBase);
+    const s6H1Doc = await s6CallsCollection.findOne({ _id: new ObjectId(s6H1.callId) });
+    const s6H1Participants = (s6H1Doc!.participants as { userId: string }[]).map((p) => ({
+      ...p,
+      joinedAt: p.userId === s6AliceId ? s6T0 : new Date(s6T0.getTime() + 1_000),
+    }));
+    await s6CallsCollection.updateOne({ _id: new ObjectId(s6H1.callId) }, {
+      $set: { createdAt: s6T0, status: 'ended', endReason: 'hangup', endedAt: new Date(s6T0.getTime() + 61_000), participants: s6H1Participants },
+    });
+
+    const s6H2 = await rpc<{ callId: string }>(aliceCookie, 'mutation', 'wyre.startCall', { chatId, kind: 'video' });
+    const s6T1 = new Date(s6HistBase + 1_000);
+    const s6H2Doc = await s6CallsCollection.findOne({ _id: new ObjectId(s6H2.callId) });
+    const s6H2Participants = (s6H2Doc!.participants as { userId: string }[]).map((p) => ({
+      ...p,
+      joinedAt: p.userId === s6AliceId ? s6T1 : null,
+    }));
+    await s6CallsCollection.updateOne({ _id: new ObjectId(s6H2.callId) }, {
+      $set: { createdAt: s6T1, status: 'ended', endReason: 'missed', endedAt: new Date(s6T1.getTime() + 60_000), participants: s6H2Participants },
+    });
+
+    const s6H3 = await rpc<{ callId: string }>(aliceCookie, 'mutation', 'wyre.startCall', { chatId, kind: 'audio' });
+    await rpc(bobCookie, 'mutation', 'wyre.declineCall', { callId: s6H3.callId });
+    const s6T2 = new Date(s6HistBase + 2_000);
+    await s6CallsCollection.updateOne({ _id: new ObjectId(s6H3.callId) }, { $set: { createdAt: s6T2 } });
+
+    const s6H4 = await rpc<{ callId: string }>(aliceCookie, 'mutation', 'wyre.startCall', { chatId: s6Group.chatId, kind: 'video' });
+    await rpc(bobCookie, 'mutation', 'wyre.acceptCall', { callId: s6H4.callId });
+    await rpc(charlieCookie, 'mutation', 'wyre.acceptCall', { callId: s6H4.callId });
+    await rpc(bobCookie, 'mutation', 'wyre.leaveCall', { callId: s6H4.callId });
+    await rpc(aliceCookie, 'mutation', 'wyre.leaveCall', { callId: s6H4.callId });
+    const s6T3 = new Date(s6HistBase + 3_000);
+    const s6H4Doc = await s6CallsCollection.findOne({ _id: new ObjectId(s6H4.callId) });
+    const s6H4Participants = (s6H4Doc!.participants as { userId: string }[]).map((p) => ({
+      ...p,
+      joinedAt: p.userId === s6AliceId ? s6T3 : p.userId === s6BobId ? new Date(s6T3.getTime() + 2_000) : new Date(s6T3.getTime() + 5_000),
+    }));
+    await s6CallsCollection.updateOne({ _id: new ObjectId(s6H4.callId) }, {
+      $set: { createdAt: s6T3, status: 'ended', endReason: 'hangup', endedAt: new Date(s6T3.getTime() + 125_000), participants: s6H4Participants },
+    });
+
+    const s6AliceHistory = await rpc<S6HistoryCall[]>(aliceCookie, 'query', 'wyre.listCalls');
+    assert.ok(Array.isArray(s6AliceHistory));
+    assert.ok(s6AliceHistory.length <= 50);
+    const s6H1Alice = s6AliceHistory.find((entry) => entry.callId === s6H1.callId);
+    assert.ok(s6H1Alice);
+    assert.equal(s6H1Alice.viewerId, s6AliceId);
+    assert.equal(s6H1Alice.chatId, chatId);
+    assert.equal(s6H1Alice.kind, 'audio');
+    assert.equal(s6H1Alice.group, false);
+    assert.equal(s6H1Alice.title, 'Боб');
+    assert.equal(s6H1Alice.createdAt, s6T0.toISOString());
+    assert.equal(s6H1Alice.endedAt, new Date(s6T0.getTime() + 61_000).toISOString());
+    assert.equal(s6H1Alice.endReason, 'hangup');
+    assert.equal(s6H1Alice.duration, 60);
+    assert.equal(s6H1Alice.direction, 'out');
+    assert.equal(s6H1Alice.missed, false);
+    assert.equal(s6H1Alice.participants.length, 2);
+    const s6H1AliceSelf = s6H1Alice.participants.find((p) => p.userId === s6AliceId);
+    assert.equal(s6H1AliceSelf?.name, 'Алиса');
+    assert.ok(s6H1AliceSelf?.initials);
+    assert.equal(s6H1AliceSelf?.colors.length, 2);
+    assert.ok(s6H1AliceSelf?.avatarUrl?.startsWith('/api/files?'));
+    const s6H1AlicePeer = s6H1Alice.participants.find((p) => p.userId === s6BobId);
+    assert.equal(s6H1AlicePeer?.name, 'Боб');
+    assert.equal(s6H1AlicePeer?.avatarUrl, undefined);
+
+    const s6BobHistory = await rpc<S6HistoryCall[]>(bobCookie, 'query', 'wyre.listCalls', { limit: 100 });
+    const s6H1Bob = s6BobHistory.find((entry) => entry.callId === s6H1.callId);
+    assert.equal(s6H1Bob?.viewerId, s6BobId);
+    assert.equal(s6H1Bob?.direction, 'in');
+    assert.equal(s6H1Bob?.missed, false);
+    assert.equal(s6H1Bob?.duration, 60);
+    assert.equal(s6H1Bob?.title, 'Алиса');
+    const s6H2Bob = s6BobHistory.find((entry) => entry.callId === s6H2.callId);
+    assert.equal(s6H2Bob?.direction, 'in');
+    assert.equal(s6H2Bob?.missed, true);
+    assert.equal(s6H2Bob?.duration, 0);
+    assert.equal(s6H2Bob?.endReason, 'missed');
+    assert.equal(s6H2Bob?.kind, 'video');
+    const s6H2Alice = s6AliceHistory.find((entry) => entry.callId === s6H2.callId);
+    assert.equal(s6H2Alice?.direction, 'out');
+    assert.equal(s6H2Alice?.missed, true);
+    assert.equal(s6H2Alice?.duration, 0);
+    assert.equal(s6H2Alice?.endReason, 'missed');
+    const s6H3Alice = s6AliceHistory.find((entry) => entry.callId === s6H3.callId);
+    const s6H3Bob = s6BobHistory.find((entry) => entry.callId === s6H3.callId);
+    assert.equal(s6H3Alice?.direction, 'out');
+    assert.equal(s6H3Alice?.missed, false);
+    assert.equal(s6H3Bob?.direction, 'in');
+    assert.equal(s6H3Bob?.missed, true);
+    assert.equal(s6H3Bob?.endReason, 'declined');
+    assert.equal(s6H3Bob?.duration, 0);
+    const s6H4Alice = s6AliceHistory.find((entry) => entry.callId === s6H4.callId);
+    assert.equal(s6H4Alice?.group, true);
+    assert.equal(s6H4Alice?.title, 'Звонок-группа');
+    assert.equal(s6H4Alice?.kind, 'video');
+    assert.equal(s6H4Alice?.duration, 123);
+    assert.equal(s6H4Alice?.participants.length, 3);
+    const s6H4Bob = s6BobHistory.find((entry) => entry.callId === s6H4.callId);
+    assert.equal(s6H4Bob?.direction, 'in');
+    assert.equal(s6H4Bob?.missed, false);
+    assert.equal(s6H4Bob?.duration, 123);
+
+    assert.deepEqual(s6AliceHistory.slice(0, 4).map((entry) => entry.callId), [s6H4.callId, s6H3.callId, s6H2.callId, s6H1.callId]);
+    for (let index = 1; index < s6AliceHistory.length; index += 1) {
+      assert.ok(Date.parse(s6AliceHistory[index - 1].createdAt) >= Date.parse(s6AliceHistory[index].createdAt));
+    }
+    const s6Limited = await rpc<S6HistoryCall[]>(aliceCookie, 'query', 'wyre.listCalls', { limit: 1 });
+    assert.equal(s6Limited.length, 1);
+    assert.equal(s6Limited[0].callId, s6H4.callId);
+    for (const badLimit of [0, 101, -1, 1.5, '10']) {
+      assert.equal((await rpcError(aliceCookie, 'query', 'wyre.listCalls', { limit: badLimit })).status, 400);
+    }
+    // Membership: Charlie is not in the direct chat, so direct calls are invisible to him.
+    const s6CharlieHistory = await rpc<S6HistoryCall[]>(charlieCookie, 'query', 'wyre.listCalls', { limit: 100 });
+    assert.equal(s6CharlieHistory.some((entry) => [s6H1.callId, s6H2.callId, s6H3.callId].includes(entry.callId)), false);
+    assert.equal(s6CharlieHistory.find((entry) => entry.callId === s6H4.callId)?.direction, 'in');
+
+    // Decoy profile: own userId, sees only its own calls.
+    const s6DecoyId = new ObjectId();
+    const s6DecoyNow = new Date();
+    const s6DecoyUsername = `wyre_decoy_${randomBytes(4).toString('hex')}`;
+    await mongoClient.db(dbName).collection('wyreUsers').insertOne({
+      _id: s6DecoyId, email: `decoy-${randomBytes(6).toString('hex')}@internal.wyre.invalid`, createdAt: s6DecoyNow, lastLoginAt: s6DecoyNow,
+    });
+    await mongoClient.db(dbName).collection('wyreProfiles').insertOne({
+      userId: s6DecoyId, email: 'decoy@internal.wyre.invalid', name: 'Алиса', username: s6DecoyUsername, usernameLower: s6DecoyUsername,
+      usernameHistory: [], bio: '', phone: null, colors: ['#8b5cf6', '#2563eb'], initials: 'АЛ', badge: null, role: 'user', warnings: [],
+      pendingChallenge: false, phoneOnboardingPending: false, challengeAttempts: 0, createdAt: s6DecoyNow, updatedAt: s6DecoyNow, lastSeenAt: s6DecoyNow,
+      presenceVisibility: 'nobody', presenceAlways: [], presenceNever: [], isDecoy: true,
+    });
+    const s6DecoyToken = randomBytes(24).toString('base64url');
+    await mongoClient.db(dbName).collection('wyreSessions').insertOne({
+      tokenHash: createHash('sha256').update(`integration-test-secret-with-more-than-32-characters:${s6DecoyToken}`).digest('hex'),
+      userId: s6DecoyId, createdAt: s6DecoyNow, expiresAt: new Date(s6DecoyNow.getTime() + 24 * 60 * 60 * 1000), lastActiveAt: s6DecoyNow,
+      totpVerified: true, pinVerified: true, webauthnAccountVerified: true, webauthnAppVerified: true, deviceApproved: true, additionalPasswordVerified: true,
+    });
+    const s6DecoyCookie = `wyre_session=${s6DecoyToken}`;
+    assert.deepEqual(await rpc<S6HistoryCall[]>(s6DecoyCookie, 'query', 'wyre.listCalls'), []);
+    assert.equal(await rpc(s6DecoyCookie, 'query', 'wyre.callState'), null);
+    const s6DecoyChat = await rpc<{ chatId: string }>(s6DecoyCookie, 'mutation', 'wyre.openDirectChat', { peerId: s6BobId });
+    const s6DecoyCall = await rpc<{ callId: string }>(s6DecoyCookie, 'mutation', 'wyre.startCall', { chatId: s6DecoyChat.chatId, kind: 'audio' });
+    await rpc(s6DecoyCookie, 'mutation', 'wyre.leaveCall', { callId: s6DecoyCall.callId });
+    const s6DecoyHistory = await rpc<S6HistoryCall[]>(s6DecoyCookie, 'query', 'wyre.listCalls');
+    assert.equal(s6DecoyHistory.length, 1);
+    assert.equal(s6DecoyHistory[0].callId, s6DecoyCall.callId);
+    assert.equal(s6DecoyHistory[0].direction, 'out');
+    assert.equal(s6DecoyHistory[0].title, 'Боб');
+    assert.equal(s6DecoyHistory.some((entry) => entry.callId === s6H1.callId), false);
+    const s6AliceAfterDecoy = await rpc<S6HistoryCall[]>(aliceCookie, 'query', 'wyre.listCalls', { limit: 100 });
+    assert.equal(s6AliceAfterDecoy.some((entry) => entry.callId === s6DecoyCall.callId), false);
+
+    // 4. updateCallMedia: joined-only, partial updates, live wyre:changed, per-user rate limit.
+    const s6NonMemberCall = await rpc<{ callId: string }>(aliceCookie, 'mutation', 'wyre.startCall', { chatId, kind: 'audio' });
+    await rpc(bobCookie, 'mutation', 'wyre.acceptCall', { callId: s6NonMemberCall.callId });
+    assert.equal((await rpcError(charlieCookie, 'mutation', 'wyre.updateCallMedia', { callId: s6NonMemberCall.callId, muted: true })).status, 400);
+    await rpc(bobCookie, 'mutation', 'wyre.leaveCall', { callId: s6NonMemberCall.callId });
+    await rpc(aliceCookie, 'mutation', 'wyre.leaveCall', { callId: s6NonMemberCall.callId });
+
+    const s6CallG = await rpc<{ callId: string }>(aliceCookie, 'mutation', 'wyre.startCall', { chatId: s6Group.chatId, kind: 'video' });
+    assert.equal((await rpcError(bobCookie, 'mutation', 'wyre.updateCallMedia', { callId: s6CallG.callId, muted: true })).status, 400, 'invited participant cannot update media');
+    await rpc(bobCookie, 'mutation', 'wyre.acceptCall', { callId: s6CallG.callId });
+    await rpc(charlieCookie, 'mutation', 'wyre.acceptCall', { callId: s6CallG.callId });
+
+    const s6Media0 = await rpc<S6CallState>(bobCookie, 'query', 'wyre.callState');
+    assert.equal(s6Media0.callId, s6CallG.callId);
+    for (const participant of s6Media0.participants) assert.deepEqual(participant.media, { muted: false, video: false, sharing: false });
+
+    assert.deepEqual(await rpc(aliceCookie, 'mutation', 'wyre.updateCallMedia', { callId: s6CallG.callId, muted: true }), {
+      ok: true, media: { muted: true, video: false, sharing: false },
+    });
+    let s6MediaState = await rpc<S6CallState>(bobCookie, 'query', 'wyre.callState');
+    assert.deepEqual(s6MediaState.participants.find((p) => p.userId === s6AliceId)?.media, { muted: true, video: false, sharing: false });
+    assert.deepEqual(s6MediaState.participants.find((p) => p.userId === s6BobId)?.media, { muted: false, video: false, sharing: false });
+    assert.deepEqual(s6MediaState.participants.find((p) => p.userId === s6CharlieId)?.media, { muted: false, video: false, sharing: false });
+
+    await rpc(aliceCookie, 'mutation', 'wyre.updateCallMedia', { callId: s6CallG.callId, video: true });
+    await rpc(aliceCookie, 'mutation', 'wyre.updateCallMedia', { callId: s6CallG.callId, sharing: true, muted: false });
+    s6MediaState = await rpc<S6CallState>(charlieCookie, 'query', 'wyre.callState');
+    assert.deepEqual(s6MediaState.participants.find((p) => p.userId === s6AliceId)?.media, { muted: false, video: true, sharing: true });
+
+    const s6Socket = io(baseUrl, {
+      extraHeaders: { Cookie: bobCookie },
+      rejectUnauthorized: false,
+      transports: ['websocket'],
+    });
+    await new Promise<void>((resolve, reject) => {
+      s6Socket.once('connect', resolve);
+      s6Socket.once('connect_error', reject);
+    });
+    const s6Changed = new Promise<string>((resolve) => {
+      s6Socket.on('wyre:changed', (payload: { collection?: string }) => {
+        if (payload?.collection === 'wyreCalls') resolve(payload.collection);
+      });
+    });
+    await rpc(aliceCookie, 'mutation', 'wyre.updateCallMedia', { callId: s6CallG.callId, video: false });
+    assert.equal(await Promise.race([s6Changed, delay(3000).then(() => 'timeout')]), 'wyreCalls');
+    s6Socket.close();
+    s6MediaState = await rpc<S6CallState>(bobCookie, 'query', 'wyre.callState');
+    assert.deepEqual(s6MediaState.participants.find((p) => p.userId === s6AliceId)?.media, { muted: false, video: false, sharing: true });
+
+    // Per-user limit: 20 updates per 10 seconds, the 21st is rejected.
+    for (let attempt = 0; attempt < 20; attempt += 1) {
+      const updated = await rpc<{ ok: boolean }>(charlieCookie, 'mutation', 'wyre.updateCallMedia', { callId: s6CallG.callId, muted: attempt % 2 === 0 });
+      assert.equal(updated.ok, true, `media update ${attempt + 1} of 20 must pass`);
+    }
+    const s6LimitedMedia = await rpcError(charlieCookie, 'mutation', 'wyre.updateCallMedia', { callId: s6CallG.callId, muted: true });
+    assert.equal(s6LimitedMedia.status, 400);
+    assert.equal(s6LimitedMedia.body.error?.message, 'Слишком частые обновления медиасостояния');
+    // The limit is per user: another participant can still update.
+    assert.equal((await rpc<{ ok: boolean }>(bobCookie, 'mutation', 'wyre.updateCallMedia', { callId: s6CallG.callId, muted: true })).ok, true);
+    s6MediaState = await rpc<S6CallState>(aliceCookie, 'query', 'wyre.callState');
+    assert.deepEqual(s6MediaState.participants.find((p) => p.userId === s6BobId)?.media, { muted: true, video: false, sharing: false });
+    assert.deepEqual(s6MediaState.participants.find((p) => p.userId === s6CharlieId)?.media, { muted: false, video: false, sharing: false });
+
+    await rpc(bobCookie, 'mutation', 'wyre.leaveCall', { callId: s6CallG.callId });
+    await rpc(charlieCookie, 'mutation', 'wyre.leaveCall', { callId: s6CallG.callId });
+    await rpc(aliceCookie, 'mutation', 'wyre.leaveCall', { callId: s6CallG.callId });
+    assert.equal((await rpcError(aliceCookie, 'mutation', 'wyre.updateCallMedia', { callId: s6CallG.callId, muted: true })).status, 400, 'ended call rejects media updates');
 
     const channel = await rpc<{ channelId: string }>(aliceCookie, 'mutation', 'wyre.createChannel', { title: 'Новости Wyre', description: 'Тестовый канал' });
     const discovered = await rpc<{ id: string; subscribed: boolean }[]>(bobCookie, 'query', 'wyre.discoverChannels', { query: 'Новости' });

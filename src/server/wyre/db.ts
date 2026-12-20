@@ -85,6 +85,12 @@ export interface CallParticipant {
   lastPingAt: Date | null;
   /** Device that accepted the call — other devices of the account stay idle. */
   joinedDeviceId?: string | null;
+  /** Media flags reported by the participant's client (mute / camera / screen share). */
+  media?: {
+    muted: boolean;
+    video: boolean;
+    sharing: boolean;
+  } | null;
 }
 
 export interface CallDocument {
