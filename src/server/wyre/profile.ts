@@ -89,6 +89,7 @@ export function serializeProfile(profile: ProfileDoc) {
     warnings: activeWarnings(profile).map((warning) => ({
       reason: warning.reason,
       issuedAt: warning.issuedAt,
+      expiresAt: warning.expiresAt ? new Date(warning.expiresAt).toISOString() : null,
     })),
     presenceVisibility: profile.presenceVisibility ?? 'contacts',
     presenceAlways: profile.presenceAlways ?? [],

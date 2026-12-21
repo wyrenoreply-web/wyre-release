@@ -195,7 +195,7 @@ interface MessageAuthorInfo {
 }
 
 async function authorInfoOf(profile: ProfileDoc | undefined): Promise<MessageAuthorInfo> {
-  if (!profile) return { name: 'Участник' };
+  if (!profile) return { name: 'Удалённый аккаунт' };
   return {
     name: profile.name || 'Участник',
     initials: profile.initials,
@@ -258,7 +258,7 @@ async function serializeMessage(message: MessageDoc, viewerId: string, viewerUse
     topicId: message.topicId ?? undefined,
     mine,
     authorId: message.authorId,
-    authorName: author?.name ?? 'Участник',
+    authorName: author?.name ?? 'Удалённый аккаунт',
     authorInitials: author?.initials,
     authorColors: author?.colors,
     authorAvatarUrl: author?.avatarUrl ?? undefined,
@@ -1008,7 +1008,7 @@ export const chatQueries = {
               messages[index - 1],
               bookmarked.has(message._id.toString()),
               chat.kind === 'group' && ['owner', 'admin'].includes(groupRole(chat, viewerId)),
-              authorInfos.get(message.authorId) ?? { name: 'Участник' },
+              authorInfos.get(message.authorId) ?? { name: 'Удалённый аккаунт' },
             )
           )
         );

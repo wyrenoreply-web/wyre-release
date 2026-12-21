@@ -118,6 +118,17 @@ async function register(email: string, name: string, username: string) {
   return verified.cookie;
 }
 
+async function loginSession(client: MongoClient, database: string, email: string, username: string, extraCookie?: string) {
+  await client.db(database).collection('wyreOtps').deleteMany({ email });
+  const outputStart = output.length;
+  assert.equal((await json('/api/auth/send-code', { email }, extraCookie)).status, 200);
+  const verified = await json<{ ok: true }>('/api/auth/verify-code', { email, code: await codeFor(email, outputStart) }, extraCookie);
+  assert.equal(verified.status, 200);
+  assert.ok(verified.cookie);
+  await rpc(verified.cookie, 'mutation', 'wyre.verifyUsername', { username });
+  return verified.cookie;
+}
+
 async function run() {
   const transcriptionServer = createServer((request, response) => {
     const chunks: Buffer[] = [];
@@ -2353,6 +2364,191 @@ async function run() {
     const eveCookie = await register('eve@example.com', 'Ева', 'eve_wyre');
     assert.equal((await rpcError(eveCookie, 'mutation', 'wyre.deleteUserAccount', { targetId: '000000000000000000000000', reason: 'нет прав' })).status, 403);
     assert.equal((await rpcError(eveCookie, 'query', 'wyre.adminUsers', { query: '' })).status, 403);
+
+    // ----- Stage 8: admin panel API, support read mark, self-service deletion and the shared cascade. -----
+    const heidiCookie = await register('heidi@example.com', 'Хайди', 'heidi_wyre');
+    const frankCookie = await register('frank@example.com', 'Фрэнк', 'frank_wyre');
+    const heidiUserId = (await rpc<{ userId: string }[]>(aliceCookie, 'query', 'wyre.searchPeople', { query: 'heidi' }))[0].userId;
+    const frankUserId = (await rpc<{ userId: string }[]>(aliceCookie, 'query', 'wyre.searchPeople', { query: 'frank' }))[0].userId;
+    const aliceProfileId = (await rpc<{ id: string }[]>(aliceCookie, 'query', 'wyre.adminUsers', { query: 'alice' }))[0].id;
+    const heidiProfileId = (await rpc<{ id: string }[]>(aliceCookie, 'query', 'wyre.adminUsers', { query: 'heidi' }))[0].id;
+    const frankProfileId = (await rpc<{ id: string }[]>(aliceCookie, 'query', 'wyre.adminUsers', { query: 'frank' }))[0].id;
+
+    // adminUsers exposes email, createdAt and lastSeenAt; moderators see a masked email, admins and the owner see it in full.
+    const ownerView = (await rpc<{ email: string; createdAt: string; lastSeenAt: string | null }[]>(aliceCookie, 'query', 'wyre.adminUsers', { query: 'frank' }))[0];
+    assert.equal(ownerView.email, 'frank@example.com');
+    assert.ok(!Number.isNaN(Date.parse(ownerView.createdAt)));
+    assert.ok(ownerView.lastSeenAt && !Number.isNaN(Date.parse(ownerView.lastSeenAt)));
+    await rpc(aliceCookie, 'mutation', 'wyre.setUserRole', { targetId: heidiProfileId, role: 'admin' });
+    await rpc(aliceCookie, 'mutation', 'wyre.setUserRole', { targetId: frankProfileId, role: 'moderator' });
+    const adminView = (await rpc<{ email: string }[]>(heidiCookie, 'query', 'wyre.adminUsers', { query: 'frank' }))[0];
+    assert.equal(adminView.email, 'frank@example.com');
+    const maskedView = (await rpc<{ email: string }[]>(frankCookie, 'query', 'wyre.adminUsers', { query: 'heidi' }))[0];
+    assert.equal(maskedView.email, 'h***@example.com');
+    // Only the owner changes roles, and the owner's own role cannot be changed.
+    assert.equal((await rpcError(heidiCookie, 'mutation', 'wyre.setUserRole', { targetId: frankProfileId, role: 'moderator' })).status, 403);
+    assert.equal((await rpcError(aliceCookie, 'mutation', 'wyre.setUserRole', { targetId: aliceProfileId, role: 'user' })).status, 403);
+
+    // serializeProfile carries expiresAt for active warnings.
+    const timedWarning = await rpc<{ warnings: number; expiresAt: string }>(aliceCookie, 'mutation', 'wyre.issueWarning', { targetId: frankProfileId, reason: 'Срочное предупреждение этапа 8', durationMinutes: 60 });
+    assert.ok(new Date(timedWarning.expiresAt).getTime() > Date.now());
+    const frankSession = await rpc<{ profile: { warnings: { reason: string; expiresAt: string | null }[] } }>(frankCookie, 'query', 'wyre.session');
+    const frankTimedWarning = frankSession.profile.warnings.find((warning) => warning.reason === 'Срочное предупреждение этапа 8');
+    assert.equal(frankTimedWarning?.expiresAt, timedWarning.expiresAt);
+
+    // adminLog keeps the old fields and adds structured raw data.
+    const structuredLog = await rpc<{ id: string; actor: string; action: string; time: string; raw?: { actorId: string; targetId: string; action: string; targetName: string; details: string; createdAt: string } }[]>(heidiCookie, 'query', 'wyre.adminLog');
+    const roleLog = structuredLog.find((entry) => entry.raw?.action === 'Изменена роль' && entry.raw.targetName === 'Хайди');
+    assert.ok(roleLog);
+    assert.equal(roleLog.actor, 'Алиса');
+    assert.equal(roleLog.raw?.targetId, heidiProfileId);
+    assert.equal(roleLog.raw?.details, 'admin');
+    assert.ok(!Number.isNaN(Date.parse(roleLog.raw?.createdAt ?? '')));
+    assert.ok(roleLog.time.length > 0);
+
+    // unbanDevice checks the device-to-target link and cannot target higher roles.
+    const heidiDevices = await rpc<{ deviceId: string }[]>(heidiCookie, 'query', 'wyre.adminUserDevices', { targetId: heidiProfileId });
+    assert.ok(heidiDevices.length >= 1);
+    assert.equal((await rpcError(heidiCookie, 'mutation', 'wyre.unbanDevice', { deviceId: heidiDevices[0].deviceId, targetId: frankProfileId })).status, 400);
+    assert.equal((await rpcError(heidiCookie, 'mutation', 'wyre.unbanDevice', { deviceId: heidiDevices[0].deviceId, targetId: aliceProfileId })).status, 403);
+
+    // Support: a user writes to Wyre, staff marks the thread as read.
+    const frankChats = await rpc<{ id: string; name: string }[]>(frankCookie, 'query', 'wyre.listChats');
+    const frankWyreChat = frankChats.find((chat) => chat.name === 'Wyre');
+    assert.ok(frankWyreChat);
+    await rpc(frankCookie, 'mutation', 'wyre.sendMessage', { chatId: frankWyreChat.id, text: 'Вопрос поддержке от Фрэнка' });
+    const threadsBefore = await rpc<{ userId: string; unread: number }[]>(heidiCookie, 'query', 'wyre.adminSupportThreads');
+    assert.ok((threadsBefore.find((thread) => thread.userId === frankUserId)?.unread ?? 0) >= 1);
+    assert.equal((await rpcError(eveCookie, 'mutation', 'wyre.adminMarkSupportRead', { userId: frankUserId })).status, 403);
+    await rpc(heidiCookie, 'mutation', 'wyre.adminMarkSupportRead', { userId: frankUserId });
+    const threadsAfter = await rpc<{ userId: string; unread: number }[]>(heidiCookie, 'query', 'wyre.adminSupportThreads');
+    assert.equal(threadsAfter.find((thread) => thread.userId === frankUserId)?.unread, 0);
+
+    // The owner cannot delete their own account.
+    const ownerSelfDelete = await rpcError(aliceCookie, 'mutation', 'wyre.deleteOwnAccount', { confirm: 'alice_wyre' });
+    assert.equal(ownerSelfDelete.status, 403);
+    assert.match(ownerSelfDelete.body.error?.message ?? '', /Владелец не может удалить аккаунт/);
+    assert.equal((await rpc<{ authenticated: boolean }>(aliceCookie, 'query', 'wyre.session')).authenticated, true);
+
+    // Self-deletion: password gate, decoy rejection and full cascade.
+    const graceEmail = 'grace@example.com';
+    const graceCookie = await register(graceEmail, 'Грейс', 'grace_wyre');
+    const graceUserId = (await rpc<{ userId: string }[]>(aliceCookie, 'query', 'wyre.searchPeople', { query: 'grace' }))[0].userId;
+    const graceProfileId = (await rpc<{ id: string }[]>(aliceCookie, 'query', 'wyre.adminUsers', { query: 'grace' }))[0].id;
+    await rpc(graceCookie, 'mutation', 'wyre.setLoginPassword', { password: 'grace-password-123' });
+    await rpc(graceCookie, 'mutation', 'wyre.setPin', { pin: '1357' });
+    await rpc(graceCookie, 'mutation', 'wyre.setDecoyCode', { code: '2468' });
+    const graceDecoyCookie = await loginSession(mongoClient, dbName, graceEmail, 'grace_wyre');
+    await rpc(graceDecoyCookie, 'mutation', 'wyre.verifyPinLogin', { pin: '2468' });
+    const graceDecoySession = await rpc<{ authenticated: boolean; profile: { isDecoy: boolean } }>(graceDecoyCookie, 'query', 'wyre.session');
+    assert.equal(graceDecoySession.profile.isDecoy, true);
+    const decoySelfDelete = await rpcError(graceDecoyCookie, 'mutation', 'wyre.deleteOwnAccount', { confirm: 'grace_wyre', password: 'grace-password-123' });
+    assert.equal(decoySelfDelete.status, 400);
+    assert.match(decoySelfDelete.body.error?.message ?? '', /Действие недоступно/);
+    const graceSettingsBefore = await mongoClient.db(dbName).collection('wyreSettings').findOne({ userId: graceUserId });
+    const graceDecoyUserId = String(graceSettingsBefore?.decoyUserId ?? '');
+    assert.ok(ObjectId.isValid(graceDecoyUserId));
+
+    // A second device of grace is banned before deletion; the primary one stays unbanned.
+    const graceDevicesBefore = await rpc<{ deviceId: string }[]>(heidiCookie, 'query', 'wyre.adminUserDevices', { targetId: graceProfileId });
+    assert.ok(graceDevicesBefore.length >= 1);
+    const graceProbe = await fetch(`${baseUrl}/api/health`);
+    const graceProbeSetCookies = typeof graceProbe.headers.getSetCookie === 'function'
+      ? graceProbe.headers.getSetCookie()
+      : [graceProbe.headers.get('set-cookie') ?? ''];
+    const graceDeviceCookie = graceProbeSetCookies.map((value) => value.split(';')[0]).find((value) => value.startsWith('wyre_device='));
+    assert.ok(graceDeviceCookie);
+    await loginSession(mongoClient, dbName, graceEmail, 'grace_wyre', graceDeviceCookie);
+    const graceDevicesAfter = await rpc<{ deviceId: string; banned: boolean }[]>(heidiCookie, 'query', 'wyre.adminUserDevices', { targetId: graceProfileId });
+    const graceSecondDevice = graceDevicesAfter.find((device) => !graceDevicesBefore.some((before) => before.deviceId === device.deviceId));
+    assert.ok(graceSecondDevice);
+    await rpc(heidiCookie, 'mutation', 'wyre.banDevice', { deviceId: graceSecondDevice.deviceId, targetId: graceProfileId, reason: 'Проверка сохранения бана устройства', durationMinutes: null });
+
+    const graceGroup = await rpc<{ chatId: string }>(graceCookie, 'mutation', 'wyre.createGroup', { title: 'Группа Грейс', memberIds: [frankUserId, heidiUserId] });
+    await rpc(graceCookie, 'mutation', 'wyre.sendMessage', { chatId: graceGroup.chatId, text: 'Сообщение Грейс в группе', kind: 'text' });
+    const graceDirect = await rpc<{ chatId: string }>(graceCookie, 'mutation', 'wyre.openDirectChat', { peerId: frankUserId });
+    await rpc(graceCookie, 'mutation', 'wyre.sendMessage', { chatId: graceDirect.chatId, text: 'Личное сообщение Грейс', kind: 'text' });
+    const graceCall = await rpc<{ callId: string }>(graceCookie, 'mutation', 'wyre.startCall', { chatId: graceDirect.chatId, kind: 'audio' });
+    await rpc(frankCookie, 'mutation', 'wyre.acceptCall', { callId: graceCall.callId });
+    assert.equal((await rpc<{ status: string } | null>(frankCookie, 'query', 'wyre.callState'))?.status, 'active');
+    await rpc(graceCookie, 'mutation', 'wyre.registerFcmToken', { token: 'grace-fcm-token-1234567890', platform: 'android' });
+    await rpc(graceCookie, 'mutation', 'wyre.createPushActionToken', {});
+
+    const wrongConfirm = await rpcError(graceCookie, 'mutation', 'wyre.deleteOwnAccount', { confirm: 'not_grace', password: 'grace-password-123' });
+    assert.equal(wrongConfirm.status, 400);
+    assert.match(wrongConfirm.body.error?.message ?? '', /Введите свой username для подтверждения/);
+    const noPassword = await rpcError(graceCookie, 'mutation', 'wyre.deleteOwnAccount', { confirm: 'grace_wyre' });
+    assert.equal(noPassword.status, 400);
+    const wrongPassword = await rpcError(graceCookie, 'mutation', 'wyre.deleteOwnAccount', { confirm: 'GRACE_WYRE', password: 'wrong-password-123' });
+    assert.equal(wrongPassword.status, 400);
+    assert.match(wrongPassword.body.error?.message ?? '', /Неверный пароль/);
+    const ownDeleted = await rpc<{ deleted: boolean }>(graceCookie, 'mutation', 'wyre.deleteOwnAccount', { confirm: '@Grace_Wyre', password: 'grace-password-123' });
+    assert.equal(ownDeleted.deleted, true);
+
+    const stage8Db = mongoClient.db(dbName);
+    assert.equal((await rpc<{ authenticated: boolean }>(graceCookie, 'query', 'wyre.session')).authenticated, false);
+    assert.equal((await rpc<{ authenticated: boolean }>(graceDecoyCookie, 'query', 'wyre.session')).authenticated, false);
+    assert.equal((await rpc<{ id: string }[]>(heidiCookie, 'query', 'wyre.adminUsers', { query: 'grace' })).length, 0);
+    assert.equal((await rpc<{ id: string }[]>(frankCookie, 'query', 'wyre.listChats')).some((chat) => chat.id === graceDirect.chatId), false);
+    const graceGroupMessages = await rpc<{ text: string; authorName: string }[]>(frankCookie, 'query', 'wyre.listMessages', { chatId: graceGroup.chatId });
+    assert.equal(graceGroupMessages.find((message) => message.text === 'Сообщение Грейс в группе')?.authorName, 'Удалённый аккаунт');
+    const graceGroupAfter = await rpc<{ members: { userId: string; role: string }[] }>(frankCookie, 'query', 'wyre.groupDetails', { chatId: graceGroup.chatId });
+    assert.equal(graceGroupAfter.members.some((member) => member.userId === graceUserId), false);
+    assert.equal(graceGroupAfter.members.find((member) => member.userId === frankUserId)?.role, 'owner');
+    assert.equal(graceGroupAfter.members.find((member) => member.userId === heidiUserId)?.role, 'member');
+    const endedCall = await stage8Db.collection('wyreCalls').findOne({ _id: new ObjectId(graceCall.callId) });
+    assert.ok(!endedCall || endedCall.status === 'ended');
+    const frankCallAfter = await rpc<{ callId?: string; status?: string } | null>(frankCookie, 'query', 'wyre.callState');
+    assert.ok(!frankCallAfter || frankCallAfter.callId !== graceCall.callId || frankCallAfter.status === 'ended');
+    assert.equal(await stage8Db.collection('wyreCallSignals').countDocuments({ callId: graceCall.callId }), 0);
+    assert.equal(await stage8Db.collection('wyreFcmTokens').countDocuments({ userId: graceUserId }), 0);
+    assert.equal(await stage8Db.collection('wyrePushActionTokens').countDocuments({ userId: graceUserId }), 0);
+    assert.equal(await stage8Db.collection('wyreDevices').countDocuments({ _id: new ObjectId(graceDevicesBefore[0].deviceId) }), 0);
+    const keptBannedDevice = await stage8Db.collection('wyreDevices').findOne({ _id: new ObjectId(graceSecondDevice.deviceId) });
+    assert.ok(keptBannedDevice && keptBannedDevice.bannedUntil);
+    assert.equal(await stage8Db.collection('wyreProfiles').countDocuments({ userId: new ObjectId(graceDecoyUserId) }), 0);
+    assert.equal(await stage8Db.collection('wyreUsers').countDocuments({ _id: new ObjectId(graceDecoyUserId) }), 0);
+    assert.equal(await stage8Db.collection('wyreSettings').countDocuments({ userId: graceDecoyUserId }), 0);
+    const stage8Log = await rpc<{ raw?: { action: string; details: string; targetName: string } }[]>(heidiCookie, 'query', 'wyre.adminLog');
+    assert.ok(stage8Log.some((entry) => entry.raw?.action === 'Удаление аккаунта' && entry.raw.details === 'самостоятельно' && entry.raw.targetName === 'Грейс'));
+
+    // A banned user cannot self-delete: the common guard returns ACCOUNT_BANNED.
+    const judyEmail = 'judy@example.com';
+    await register(judyEmail, 'Джуди', 'judy_wyre');
+    const judyProfileId = (await rpc<{ id: string }[]>(aliceCookie, 'query', 'wyre.adminUsers', { query: 'judy' }))[0].id;
+    await rpc(heidiCookie, 'mutation', 'wyre.banUser', { targetId: judyProfileId, reason: 'Проверка бана перед удалением', durationMinutes: 60 });
+    const judySecondCookie = await loginSession(mongoClient, dbName, judyEmail, 'judy_wyre');
+    const bannedSelfDelete = await rpcError(judySecondCookie, 'mutation', 'wyre.deleteOwnAccount', { confirm: 'judy_wyre' });
+    assert.equal(bannedSelfDelete.status, 403);
+    assert.equal(bannedSelfDelete.body.error?.code, 'ACCOUNT_BANNED');
+    await rpc(heidiCookie, 'mutation', 'wyre.unbanUser', { targetId: judyProfileId });
+
+    // Password attempts share the sign-in limit: five failures lock deletion attempts.
+    const liamCookie = await register('liam@example.com', 'Лиам', 'liam_wyre');
+    await rpc(liamCookie, 'mutation', 'wyre.setLoginPassword', { password: 'liam-password-123' });
+    for (let attempt = 0; attempt < 4; attempt += 1) {
+      assert.equal((await rpcError(liamCookie, 'mutation', 'wyre.deleteOwnAccount', { confirm: 'liam_wyre', password: 'wrong-password-123' })).status, 400);
+    }
+    const fifthWrong = await rpcError(liamCookie, 'mutation', 'wyre.deleteOwnAccount', { confirm: 'liam_wyre', password: 'wrong-password-123' });
+    assert.equal(fifthWrong.body.error?.code, 'PASSWORD_LOCKED');
+    const lockedAttempt = await rpcError(liamCookie, 'mutation', 'wyre.deleteOwnAccount', { confirm: 'liam_wyre', password: 'liam-password-123' });
+    assert.equal(lockedAttempt.body.error?.code, 'PASSWORD_RATE_LIMIT');
+
+    // Admin deletion uses the same cascade: group messages stay, ownership moves on, the reason is logged.
+    const kateCookie = await register('kate@example.com', 'Кейт', 'kate_wyre');
+    const kateProfileId = (await rpc<{ id: string }[]>(aliceCookie, 'query', 'wyre.adminUsers', { query: 'kate' }))[0].id;
+    const kateGroup = await rpc<{ chatId: string }>(kateCookie, 'mutation', 'wyre.createGroup', { title: 'Группа Кейт', memberIds: [frankUserId, heidiUserId] });
+    await rpc(kateCookie, 'mutation', 'wyre.sendMessage', { chatId: kateGroup.chatId, text: 'Сообщение Кейт в группе', kind: 'text' });
+    assert.equal((await rpcError(frankCookie, 'mutation', 'wyre.deleteUserAccount', { targetId: kateProfileId, reason: 'у модератора нет прав на удаление' })).status, 403);
+    await rpc(heidiCookie, 'mutation', 'wyre.deleteUserAccount', { targetId: kateProfileId, reason: 'Проверка админского удаления' });
+    assert.equal((await rpc<{ authenticated: boolean }>(kateCookie, 'query', 'wyre.session')).authenticated, false);
+    const kateGroupMessages = await rpc<{ text: string; authorName: string }[]>(frankCookie, 'query', 'wyre.listMessages', { chatId: kateGroup.chatId });
+    assert.equal(kateGroupMessages.find((message) => message.text === 'Сообщение Кейт в группе')?.authorName, 'Удалённый аккаунт');
+    const kateGroupAfter = await rpc<{ members: { userId: string; role: string }[] }>(frankCookie, 'query', 'wyre.groupDetails', { chatId: kateGroup.chatId });
+    assert.equal(kateGroupAfter.members.find((member) => member.userId === frankUserId)?.role, 'owner');
+    const adminDeleteLog = await rpc<{ raw?: { action: string; details: string; targetName: string } }[]>(heidiCookie, 'query', 'wyre.adminLog');
+    assert.ok(adminDeleteLog.some((entry) => entry.raw?.action === 'Удаление аккаунта' && entry.raw.details === 'Проверка админского удаления' && entry.raw.targetName === 'Кейт'));
+
     // Prompt-injection guard: the image marker is parsed from the assistant's
     // own reply only — a user message cannot trigger image generation directly.
 

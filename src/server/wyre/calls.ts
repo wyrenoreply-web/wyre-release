@@ -83,7 +83,7 @@ async function sessionDeviceId(tokenHash: string | undefined): Promise<string | 
  * are all still in the call; `userIds` narrows this to sessions involving the
  * participants who have just left (or gone stale).
  */
-async function endRemoteControlSession(callId: ObjectId, userIds?: string[]): Promise<boolean> {
+export async function endRemoteControlSession(callId: ObjectId, userIds?: string[]): Promise<boolean> {
   const call = await dbCalls.findOne({ _id: callId });
   const control = call?.remoteControl;
   if (!call || !control || !['pending', 'active'].includes(control.status)) return false;
@@ -96,7 +96,7 @@ async function endRemoteControlSession(callId: ObjectId, userIds?: string[]): Pr
   return Boolean(result.matchedCount);
 }
 
-async function endCall(callId: ObjectId, reason: 'hangup' | 'declined' | 'missed' | 'stale' | 'failed') {
+export async function endCall(callId: ObjectId, reason: 'hangup' | 'declined' | 'missed' | 'stale' | 'failed') {
   await dbCalls.updateOne(
     { _id: callId, status: { $ne: 'ended' } },
     { $set: { status: 'ended', endedAt: new Date(), endReason: reason } }

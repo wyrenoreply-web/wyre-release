@@ -1,10 +1,13 @@
 import z from 'zod';
 import { dbDeviceAccounts, dbDevices, dbSessions, dbUsers } from '../core/authDb';
+import { verifyPassword } from '../core/auth';
 import { ObjectId } from '../core/database';
+import { env } from '../core/env';
 import { AppError, ValidationError } from '../core/errors';
 import { deleteStoredFile } from '../core/storage';
 import type { UserInfo } from '../core/types';
 
+import { endCall, endRemoteControlSession } from './calls';
 import {
   dbAdminActions,
   dbCallInvites,
@@ -17,10 +20,12 @@ import {
   dbDrafts,
   dbFamilyInvites,
   dbFamilyLinks,
+  dbFcmTokens,
   dbMessageBookmarks,
   dbMessages,
   dbNotificationJobs,
   dbProfiles,
+  dbPushActionTokens,
   dbPushSubscriptions,
   dbQuietCareAlerts,
   dbReminders,
@@ -67,6 +72,13 @@ function assertCanTarget(actor: ProfileDoc, target: ProfileDoc) {
   }
 }
 
+/** Moderators see only the domain and first letter of an email address. */
+function maskEmail(email: string) {
+  const [local, domain] = (email ?? '').split('@');
+  if (!domain) return '***';
+  return `${local.slice(0, 1) || '*'}***@${domain}`;
+}
+
 export async function logAction(actor: ProfileDoc, target: ProfileDoc, action: string, details: string) {
   await dbAdminActions.insertOne({
     actorId: actor._id.toString(),
@@ -81,9 +93,10 @@ export async function logAction(actor: ProfileDoc, target: ProfileDoc, action: s
 
 export const moderationQueries = {
   adminUsers: async (args: unknown, { user }: { user: UserInfo | null }) => {
-    await requireStaff(user);
+    const actor = await requireStaff(user);
     const { query } = z.object({ query: z.string().trim().max(100).default('') }).parse(args);
     const normalized = query.toLowerCase();
+    const canSeeEmail = roleRank[actor.role] >= roleRank.admin;
     const profiles = await dbProfiles.fetch({ isDecoy: { $ne: true }, isService: { $ne: true } }, { sort: { createdAt: 1 }, limit: 200 });
     return profiles
       .filter((profile) => !normalized || `${profile.name} ${profile.username} ${profile.email}`.toLowerCase().includes(normalized))
@@ -93,6 +106,9 @@ export const moderationQueries = {
           id: profile._id.toString(),
           name: profile.name,
           username: `@${profile.username}`,
+          email: canSeeEmail ? profile.email : maskEmail(profile.email),
+          createdAt: new Date(profile.createdAt).toISOString(),
+          lastSeenAt: profile.lastSeenAt ? new Date(profile.lastSeenAt).toISOString() : null,
           initials: profile.initials,
           colors: [profile.colors[0], profile.colors[1]],
           warnings: warnings.length,
@@ -119,6 +135,14 @@ export const moderationQueries = {
       actor: entry.actorName,
       action: `${entry.action}: ${entry.targetName}${entry.details ? ` · ${entry.details}` : ''}`,
       time: new Date(entry.createdAt).toLocaleString('ru-RU'),
+      raw: {
+        actorId: entry.actorId,
+        targetId: entry.targetId,
+        action: entry.action,
+        targetName: entry.targetName,
+        details: entry.details,
+        createdAt: new Date(entry.createdAt).toISOString(),
+      },
     }));
   },
 
@@ -223,6 +247,7 @@ export const moderationMutations = {
     const { targetId, role } = z.object({ targetId: z.string(), role: z.enum(['user', 'moderator', 'admin']) }).parse(args);
     const target = await targetProfile(targetId);
     if (target.role === 'owner') throw new AppError('Роль владельца задаётся только через OWNER_EMAIL', 403, 'FORBIDDEN');
+    assertCanTarget(actor, target);
     await dbProfiles.updateOne({ _id: target._id }, { $set: { role, updatedAt: new Date() } });
     await logAction(actor, target, 'Изменена роль', role);
     return { role };
@@ -288,8 +313,11 @@ export const moderationMutations = {
     const actor = await requireStaff(user, 'admin');
     const { deviceId, targetId } = z.object({ deviceId: z.string().refine(ObjectId.isValid), targetId: z.string() }).parse(args);
     const target = await targetProfile(targetId);
+    assertCanTarget(actor, target);
     const device = await dbDevices.findOne({ _id: new ObjectId(deviceId) });
     if (!device) throw new ValidationError('Устройство не найдено');
+    const link = await dbDeviceAccounts.findOne({ deviceId: device._id, userId: target.userId });
+    if (!link) throw new ValidationError('Это устройство не связано с пользователем');
     await dbDevices.updateOne({ _id: device._id }, { $set: { bannedUntil: null, banReason: null, bannedBy: null } });
     await logAction(actor, target, 'Разблокировка устройства', '');
     return { banned: false };
@@ -306,10 +334,9 @@ export const moderationMutations = {
   },
 
   /**
-   * Full account deletion by staff. Every row owned by the user is removed,
-   * direct chats die together with their history, and in groups only the
-   * membership goes (the group itself keeps living without them). The action
-   * is logged before the profile disappears.
+   * Full account deletion by staff. Direct chats die with their history,
+   * group messages stay attributed to the deleted author, and the action is
+   * logged before the profile disappears.
    */
   deleteUserAccount: async (args: unknown, { user }: { user: UserInfo | null }) => {
     const actor = await requireStaff(user, 'admin');
@@ -320,70 +347,234 @@ export const moderationMutations = {
     assertCanTarget(actor, target);
     if (target.isService) throw new ValidationError('Сервисные аккаунты удалить нельзя');
 
-    const userId = target.userId;
-    const userIdString = userId.toString();
     await logAction(actor, target, 'Удаление аккаунта', reason);
+    await deleteAccountCascade(target.userId);
+    return { deleted: true };
+  },
 
-    const chats = await dbChats.fetch({ memberIds: userIdString }, { limit: 500 });
-    for (const chat of chats) {
-      const chatId = chat._id.toString();
-      if (chat.kind === 'direct') {
-        await dbMessages.deleteMany({ chatId });
-        await dbTopics.deleteMany({ chatId });
-        await dbSharedNotes.deleteMany({ chatId });
-        await dbCalls.deleteMany({ chatId });
-        await dbCallSignals.deleteMany({ chatId });
-        await dbCallInvites.deleteMany({ chatId });
-        await dbChats.deleteOne({ _id: chat._id });
-      } else {
-        await dbChats.updateOne({ _id: chat._id }, { $pull: { memberIds: userIdString, members: { userId: userIdString } } });
+  /**
+   * Self-service account deletion. Requires the exact username and, when the
+   * login password is enabled, that password with the same attempt limits as
+   * password sign-in. Owners and decoy sessions cannot delete the account.
+   */
+  deleteOwnAccount: async (args: unknown, { user }: { user: UserInfo | null }) => {
+    const profile = await requireVerifiedProfile(user);
+    if (profile.isDecoy || profile.isService) throw new ValidationError('Действие недоступно');
+    if (profile.role === 'owner' || (env.OWNER_EMAIL && profile.email === env.OWNER_EMAIL)) {
+      throw new AppError('Владелец не может удалить аккаунт', 403, 'FORBIDDEN');
+    }
+    const { confirm, password } = z
+      .object({ confirm: z.string().max(100), password: z.string().max(128).optional() })
+      .parse(args);
+    const candidate = confirm.trim().replace(/^@+/, '').toLowerCase();
+    if (candidate !== profile.usernameLower) throw new ValidationError('Введите свой username для подтверждения');
+
+    const account = await dbUsers.findOne({ _id: profile.userId });
+    if (account?.loginPasswordVerifier) {
+      if (!password) throw new ValidationError('Введите пароль', 'INVALID_PASSWORD');
+      if (account.loginPasswordLockedUntil && account.loginPasswordLockedUntil.getTime() > Date.now()) {
+        throw new ValidationError('Слишком много попыток. Попробуйте позже.', 'PASSWORD_RATE_LIMIT');
+      }
+      if (!await verifyPassword(password, account.loginPasswordVerifier)) {
+        const attempts = (account.loginPasswordFailedAttempts ?? 0) + 1;
+        await dbUsers.updateOne(
+          { _id: account._id },
+          { $set: { loginPasswordFailedAttempts: attempts, loginPasswordLockedUntil: attempts >= 5 ? new Date(Date.now() + 15 * 60_000) : null } },
+        );
+        throw new ValidationError('Неверный пароль', attempts >= 5 ? 'PASSWORD_LOCKED' : 'INVALID_PASSWORD');
+      }
+      await dbUsers.updateOne({ _id: account._id }, { $set: { loginPasswordFailedAttempts: 0, loginPasswordLockedUntil: null } });
+    }
+
+    await logAction(profile, profile, 'Удаление аккаунта', 'самостоятельно');
+    await deleteAccountCascade(profile.userId);
+    return { deleted: true };
+  },
+};
+
+type ChatDoc = NonNullable<Awaited<ReturnType<typeof dbChats.findOne>>>;
+
+/** Removes a group that has no members left together with everything inside it. */
+async function deleteGroupCascade(chat: ChatDoc) {
+  const chatId = chat._id.toString();
+  const [messages, calls] = await Promise.all([
+    dbMessages.fetch({ chatId }),
+    dbCalls.fetch({ chatId }),
+  ]);
+  for (const message of messages) {
+    if (message.filePath) await deleteStoredFile(message.filePath).catch(() => undefined);
+    for (const voice of Object.values(message.voiceTranslations ?? {})) {
+      if (voice?.filePath) await deleteStoredFile(voice.filePath).catch(() => undefined);
+    }
+  }
+  const callIds = calls.map((call) => call._id.toString());
+  await Promise.all([
+    messages.length ? dbMessageBookmarks.deleteMany({ messageId: { $in: messages.map((message) => message._id.toString()) } }) : Promise.resolve(),
+    dbDrafts.deleteMany({ chatId }),
+    dbScheduledMessages.deleteMany({ chatId }),
+    dbReminders.deleteMany({ chatId }),
+    dbSharedNotes.deleteMany({ chatId }),
+    dbTopics.deleteMany({ chatId }),
+    callIds.length ? dbCallSignals.deleteMany({ callId: { $in: callIds } }) : Promise.resolve(),
+    dbCallInvites.deleteMany({ chatId }),
+    callIds.length ? dbCallInvites.deleteMany({ callId: { $in: callIds } }) : Promise.resolve(),
+    dbCalls.deleteMany({ chatId }),
+    dbMessages.deleteMany({ chatId }),
+  ]);
+  await dbChats.deleteOne({ _id: chat._id });
+}
+
+/**
+ * Shared account-deletion cascade used by staff deletion and self-deletion.
+ * Applies to the primary account and its linked decoy profile:
+ * - active calls: the account leaves, Remote Control ends, <2 left ends the call;
+ * - groups: ownership is handed over (admin first, otherwise the first member),
+ *   messages authored by the account stay in the group history;
+ * - direct chats are removed completely, including message files in storage;
+ * - personal rows, channels, sessions (including decoy sessions), push/FCM/
+ *   push-action tokens, device links, orphaned non-banned devices and avatars.
+ */
+export async function deleteAccountCascade(userId: ObjectId, _options: { reason?: string } = {}) {
+  const userIdString = userId.toString();
+  const settings = await dbSettings.findOne({ userId: userIdString });
+  const targetIds: ObjectId[] = [userId];
+  const targetIdStrings: string[] = [userIdString];
+  if (settings?.decoyUserId && ObjectId.isValid(settings.decoyUserId) && settings.decoyUserId !== userIdString) {
+    const decoyId = new ObjectId(settings.decoyUserId);
+    const decoyProfile = await dbProfiles.findOne({ userId: decoyId, isDecoy: true });
+    if (decoyProfile) {
+      targetIds.push(decoyId);
+      targetIdStrings.push(settings.decoyUserId);
+    }
+  }
+  const profiles: ProfileDoc[] = [];
+  for (const id of targetIds) {
+    const profile = await dbProfiles.findOne({ userId: id });
+    if (profile) profiles.push(profile);
+  }
+  const deviceIds = new Map<string, ObjectId>();
+
+  for (let index = 0; index < targetIds.length; index += 1) {
+    const uid = targetIds[index];
+    const uidString = targetIdStrings[index];
+
+    // Active calls: leave, end Remote Control, finish the call if nobody is left.
+    const calls = await dbCalls.fetch({ status: { $in: ['ringing', 'active'] }, memberIds: uidString }, { limit: 200 });
+    for (const call of calls) {
+      const now = new Date();
+      const participants = (call.participants ?? []).map((participant) =>
+        participant.userId === uidString ? { ...participant, state: 'left' as const, leftAt: now, lastPingAt: null } : participant,
+      );
+      await dbCalls.updateOne({ _id: call._id }, { $set: { participants } });
+      await endRemoteControlSession(call._id, [uidString]);
+      const remaining = participants.filter((participant) => participant.state === 'joined' || participant.state === 'invited');
+      if (remaining.length < 2) {
+        await endCall(call._id, 'hangup');
+        await dbCallSignals.deleteMany({ callId: call._id.toString() });
       }
     }
 
-    // Personal rows and content authored by the deleted account.
-    await dbMessages.deleteMany({ authorId: userIdString });
-    await dbMessageBookmarks.deleteMany({ userId: userIdString });
-    await dbDrafts.deleteMany({ userId: userIdString });
-    await dbScheduledMessages.deleteMany({ userId: userIdString });
-    await dbReminders.deleteMany({ userId: userIdString });
-    await dbSettings.deleteMany({ userId: userIdString });
-    await dbWebAuthnCredentials.deleteMany({ userId: userIdString });
-    await dbStoryViews.deleteMany({ viewerId: userIdString });
-    const ownStories = await dbStories.fetch({ authorId: userIdString }, { limit: 500 });
+    // Chats: direct chats die completely, groups keep their history.
+    const chats = await dbChats.fetch({ memberIds: uidString }, { limit: 500 });
+    for (const chat of chats) {
+      const chatId = chat._id.toString();
+      if (chat.kind === 'direct') {
+        const messages = await dbMessages.fetch({ chatId }, { limit: 2000 });
+        for (const message of messages) {
+          if (message.filePath) await deleteStoredFile(message.filePath).catch(() => undefined);
+          for (const voice of Object.values(message.voiceTranslations ?? {})) {
+            if (voice?.filePath) await deleteStoredFile(voice.filePath).catch(() => undefined);
+          }
+        }
+        await Promise.all([
+          dbMessages.deleteMany({ chatId }),
+          dbTopics.deleteMany({ chatId }),
+          dbSharedNotes.deleteMany({ chatId }),
+          dbCalls.deleteMany({ chatId }),
+          dbCallSignals.deleteMany({ chatId }),
+          dbCallInvites.deleteMany({ chatId }),
+        ]);
+        await dbChats.deleteOne({ _id: chat._id });
+        continue;
+      }
+      const removed = (chat.members ?? []).find((member) => member.userId === uidString);
+      const members = (chat.members ?? []).filter((member) => member.userId !== uidString);
+      const memberIds = (chat.memberIds ?? []).filter((id) => id !== uidString);
+      if (memberIds.length === 0) {
+        await deleteGroupCascade(chat);
+        continue;
+      }
+      let createdBy = chat.createdBy;
+      let nextMembers = members;
+      if (createdBy === uidString || removed?.role === 'owner') {
+        const successor = members.find((member) => member.role === 'admin') ?? members[0];
+        if (successor) {
+          createdBy = successor.userId;
+          nextMembers = members.map((member) => (member.userId === successor.userId ? { ...member, role: 'owner' as const } : member));
+        }
+      }
+      await dbChats.updateOne({ _id: chat._id }, { $set: { createdBy, memberIds, members: nextMembers } });
+    }
+
+    // Personal rows and content authored by the account.
+    await dbMessageBookmarks.deleteMany({ userId: uidString });
+    await dbDrafts.deleteMany({ userId: uidString });
+    await dbScheduledMessages.deleteMany({ userId: uidString });
+    await dbReminders.deleteMany({ userId: uidString });
+    await dbWebAuthnCredentials.deleteMany({ userId: uidString });
+    await dbStoryViews.deleteMany({ viewerId: uidString });
+    const ownStories = await dbStories.fetch({ authorId: uidString }, { limit: 500 });
     for (const story of ownStories) {
+      if (story.filePath) await deleteStoredFile(story.filePath).catch(() => undefined);
       await dbStoryViews.deleteMany({ storyId: story._id.toString() });
       await dbStories.deleteOne({ _id: story._id });
     }
-    await dbUserBlocks.deleteMany({ $or: [{ blockerId: userIdString }, { blockedId: userIdString }] });
-    await dbFamilyInvites.deleteMany({ guardianId: userIdString });
-    await dbFamilyLinks.deleteMany({ $or: [{ guardianId: userIdString }, { childId: userIdString }] });
-    await dbQuietCareAlerts.deleteMany({ $or: [{ subjectId: userIdString }, { recipientId: userIdString }] });
-    await dbNotificationJobs.deleteMany({ recipientId: userIdString });
-    await dbYandexLinkRequests.deleteMany({ userId });
+    await dbUserBlocks.deleteMany({ $or: [{ blockerId: uidString }, { blockedId: uidString }] });
+    await dbFamilyInvites.deleteMany({ guardianId: uidString });
+    await dbFamilyLinks.deleteMany({ $or: [{ guardianId: uidString }, { childId: uidString }] });
+    await dbQuietCareAlerts.deleteMany({ $or: [{ subjectId: uidString }, { recipientId: uidString }] });
+    await dbNotificationJobs.deleteMany({ recipientId: uidString });
+    await dbYandexLinkRequests.deleteMany({ userId: uid });
 
     // Channels: subscriptions are pulled, owned channels die with their posts.
-    await dbChannels.updateMany({ subscriberIds: userIdString }, { $pull: { subscriberIds: userIdString } });
-    const ownedChannels = await dbChannels.fetch({ ownerId: userIdString }, { limit: 50 });
+    await dbChannels.updateMany({ subscriberIds: uidString }, { $pull: { subscriberIds: uidString } });
+    const ownedChannels = await dbChannels.fetch({ ownerId: uidString }, { limit: 50 });
     for (const channel of ownedChannels) {
       const channelId = channel._id.toString();
       await dbChannelPosts.deleteMany({ channelId });
       await dbChannelComments.deleteMany({ channelId });
       await dbChannels.deleteOne({ _id: channel._id });
     }
-    await dbChannelPosts.deleteMany({ authorId: userIdString });
-    await dbChannelComments.deleteMany({ authorId: userIdString });
+    await dbChannelPosts.deleteMany({ authorId: uidString });
+    await dbChannelComments.deleteMany({ authorId: uidString });
 
-    // Auth identity last: sessions, push, devices, the user record itself.
-    await dbSessions.deleteMany({ userId });
-    await dbPushSubscriptions.deleteMany({ userId: userIdString });
-    await dbDeviceAccounts.deleteMany({ userId });
-    await dbUsers.deleteOne({ _id: userId });
-    if (target.avatarPath) await deleteStoredFile(target.avatarPath).catch(() => undefined);
-    await dbProfiles.deleteOne({ _id: target._id });
+    const links = await dbDeviceAccounts.fetch({ userId: uid }, { limit: 100 });
+    for (const link of links) deviceIds.set(link.deviceId.toString(), link.deviceId);
+  }
 
-    return { deleted: true };
-  },
-};
+  // Auth identity, push and device links for both the primary and decoy slots.
+  await dbSessions.deleteMany({ userId: { $in: targetIds } });
+  await dbPushSubscriptions.deleteMany({ userId: { $in: targetIdStrings } });
+  await dbFcmTokens.deleteMany({ userId: { $in: targetIdStrings } });
+  await dbPushActionTokens.deleteMany({ userId: { $in: targetIdStrings } });
+  await dbDeviceAccounts.deleteMany({ userId: { $in: targetIds } });
+  // Only devices with no remaining accounts are removed, and a device under an
+  // active ban keeps its record so the ban survives account deletion.
+  for (const deviceId of deviceIds.values()) {
+    if (await dbDeviceAccounts.countDocuments({ deviceId }) > 0) continue;
+    const device = await dbDevices.findOne({ _id: deviceId });
+    if (!device) continue;
+    const activelyBanned = Boolean(device.bannedUntil && new Date(device.bannedUntil).getTime() > Date.now());
+    if (activelyBanned) continue;
+    await dbDevices.deleteOne({ _id: deviceId });
+  }
+  for (const profile of profiles) {
+    if (profile.avatarPath) await deleteStoredFile(profile.avatarPath).catch(() => undefined);
+    await dbProfiles.deleteOne({ _id: profile._id });
+  }
+  await dbUsers.deleteMany({ _id: { $in: targetIds } });
+  await dbSettings.deleteMany({ userId: { $in: targetIdStrings } });
+}
 
 export function formatDuration(durationMinutes: number) {
   const days = Math.floor(durationMinutes / 1440);

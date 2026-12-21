@@ -345,4 +345,18 @@ export const serviceMutations = {
     await logAction(actor, actor, 'Рассылка Wyre', `${text.trim().slice(0, 120)} · получателей: ${sent}`);
     return { sent };
   },
+
+  /** Marks the user's support messages as read on the official Wyre side. */
+  adminMarkSupportRead: async (args: unknown, { user }: { user: UserInfo | null }) => {
+    await requireStaff(user);
+    const { userId } = z.object({ userId: z.string() }).parse(args);
+    if (!ObjectId.isValid(userId)) throw new ValidationError('Пользователь не найден');
+    const chat = await dbChats.findOne({ pairKey: servicePairKey(userId, WYRE_SERVICE_USER_ID) });
+    if (!chat) return { ok: true };
+    const members = (chat.members ?? []).map((member) =>
+      member.userId === WYRE_SERVICE_USER_ID ? { ...member, unread: 0, unreadMentions: 0 } : member,
+    );
+    await dbChats.updateOne({ _id: chat._id }, { $set: { members } });
+    return { ok: true };
+  },
 };
