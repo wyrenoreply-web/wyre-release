@@ -14,6 +14,10 @@ const schema = z.object({
   NODE_ENV: z.enum(['development', 'test', 'production']).default('development'),
   PORT: z.coerce.number().int().min(1).max(65535).default(3000),
   SITE_URL: z.string().url().default('https://localhost:3000'),
+  // Built web client (design dist: index.html + sw.js). Served by the same server in every mode.
+  CLIENT_DIST: z.string().min(1).default('dist/client'),
+  // Desktop installer / Android APK + update manifests, served read-only at /updates.
+  UPDATES_DIR: z.string().min(1).default('./updates'),
   HTTPS_KEY_FILE: z.string().default(''),
   HTTPS_CERT_FILE: z.string().default(''),
   HTTPS_DEV_CERT_DIR: z.string().default('./data/tls'),

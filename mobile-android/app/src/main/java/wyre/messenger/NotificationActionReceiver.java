@@ -8,7 +8,6 @@ import android.content.SharedPreferences;
 
 import java.io.OutputStream;
 import java.net.HttpURLConnection;
-import java.net.URL;
 import java.nio.charset.StandardCharsets;
 
 /**
@@ -64,7 +63,7 @@ public class NotificationActionReceiver extends BroadcastReceiver {
                     return;
                 }
 
-                post(serverUrl + endpoint, body);
+                post(serverUrl, endpoint, body, prefs.getBoolean(MainActivity.KEY_TRUST_SSL, false));
             } catch (Exception ignored) {
                 // A failed notification action is simply dropped; the user can
                 // always act inside the app.
@@ -80,12 +79,13 @@ public class NotificationActionReceiver extends BroadcastReceiver {
         return results.getCharSequence(WyreFirebaseMessagingService.KEY_REPLY_TEXT);
     }
 
-    private static void post(String url, String jsonBody) throws Exception {
-        HttpURLConnection connection = (HttpURLConnection) new URL(url).openConnection();
+    private static void post(String serverUrl, String endpoint, String jsonBody, boolean trustSsl) throws Exception {
+        // Same narrow TLS policy as the WebView: self-signed trust only for the
+        // configured server host, never accept-all.
+        String url = serverUrl + endpoint;
+        HttpURLConnection connection = Tls.open(url, serverUrl, trustSsl);
         try {
             connection.setRequestMethod("POST");
-            connection.setConnectTimeout(10_000);
-            connection.setReadTimeout(10_000);
             connection.setDoOutput(true);
             connection.setRequestProperty("Content-Type", "application/json");
             byte[] bytes = jsonBody.getBytes(StandardCharsets.UTF_8);

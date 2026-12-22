@@ -81,6 +81,15 @@ export const pushActionMutations = {
     );
     return { registered: true };
   },
+
+  // Logout on the Android shell: the device must stop receiving background push
+  // for the account that just signed out. Only the caller's own token is removed.
+  unregisterFcmToken: async (args: unknown, { user }: { user: UserInfo | null }) => {
+    const profile = await requireVerifiedProfile(user);
+    const { token } = z.object({ token: z.string().min(20).max(4096) }).parse(args);
+    const result = await dbFcmTokens.deleteMany({ token, userId: profile.userId.toString() });
+    return { removed: result.deletedCount ?? 0 };
+  },
 };
 
 const actionSchema = z.object({

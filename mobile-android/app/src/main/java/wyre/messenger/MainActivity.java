@@ -103,6 +103,38 @@ public class MainActivity extends Activity {
         } else {
             showWebView();
         }
+        UpdateManager.schedule(this, handler);
+    }
+
+    /** True when the URL belongs to the configured Wyre server origin (scheme, host, port). */
+    private boolean isServerUrl(String url) {
+        if (url == null || serverUrl == null || serverUrl.isEmpty()) return false;
+        try {
+            Uri target = Uri.parse(url);
+            Uri server = Uri.parse(serverUrl);
+            String targetScheme = target.getScheme();
+            if (targetScheme == null || !targetScheme.equalsIgnoreCase(server.getScheme())) return false;
+            String targetHost = target.getHost();
+            String serverHost = server.getHost();
+            if (targetHost == null || serverHost == null || !targetHost.equalsIgnoreCase(serverHost)) return false;
+            return target.getPort() == server.getPort();
+        } catch (Exception error) {
+            return false;
+        }
+    }
+
+    /** Self-signed certificate error: untrusted authority on a single self-issued certificate. */
+    @SuppressWarnings("deprecation")
+    private static boolean isSelfSignedError(SslError error) {
+        if (error == null || error.getPrimaryError() != SslError.SSL_UNTRUSTED) return false;
+        android.net.http.SslCertificate cert = error.getCertificate();
+        if (cert == null) return false;
+        android.net.http.SslCertificate.DName issuedBy = cert.getIssuedBy();
+        android.net.http.SslCertificate.DName issuedTo = cert.getIssuedTo();
+        if (issuedBy == null || issuedTo == null) return false;
+        String by = issuedBy.getDName();
+        String to = issuedTo.getDName();
+        return by != null && by.equals(to);
     }
 
     private void requestCallPermissions() {
@@ -306,8 +338,16 @@ public class MainActivity extends Activity {
             settings.setMediaPlaybackRequiresUserGesture(false);
             settings.setSupportZoom(false);
             settings.setDisplayZoomControls(false);
-            settings.setAllowFileAccess(true);
+            // The app only renders the remote Wyre origin: no local file access
+            // and no mixed content. Content access stays on because attachments
+            // picked in the system chooser arrive as content:// URIs.
+            settings.setAllowFileAccess(false);
             settings.setAllowContentAccess(true);
+            settings.setAllowFileAccessFromFileURLs(false);
+            settings.setAllowUniversalAccessFromFileURLs(false);
+            settings.setMixedContentMode(WebSettings.MIXED_CONTENT_NEVER_ALLOW);
+            // Remote debugging only in debug builds.
+            android.webkit.WebView.setWebContentsDebuggingEnabled(BuildConfig.DEBUG);
             CookieManager.getInstance().setAcceptCookie(true);
 
             // Service worker: офлайн-оболочка «как в последний раз» — та же,
@@ -323,15 +363,19 @@ public class MainActivity extends Activity {
                 // тогда ограничивается кэшем запросов в localStorage.
             }
 
-            // Мост для биометрии и фоновых push (см. utils/native.ts).
+            // Мост для биометрии и фоновых push (см. src/lib/nativeShell.ts).
+            // Safe only because navigation is restricted to the Wyre server
+            // origin below: external pages open in the system browser and never
+            // get window.WyreNative.
             webView.addJavascriptInterface(new WyreNativeBridge(), "WyreNative");
 
             webView.setWebViewClient(new WebViewClient() {
                 @Override
                 public void onReceivedSslError(WebView view, SslErrorHandler handler, SslError error) {
-                    // Локальный сервер разработки использует самоподписанный
-                    // сертификат; пользователь явно включил доверие к нему.
-                    if (trustSsl && error.getUrl() != null && error.getUrl().startsWith(serverUrl)) {
+                    // Narrow self-signed trust: only the configured server origin,
+                    // only the "untrusted authority" error and only a self-signed
+                    // certificate. Anything else is rejected.
+                    if (trustSsl && error != null && isServerUrl(error.getUrl()) && isSelfSignedError(error)) {
                         handler.proceed();
                     } else {
                         handler.cancel();
@@ -342,16 +386,25 @@ public class MainActivity extends Activity {
                 @SuppressWarnings("deprecation")
                 @Override
                 public boolean shouldOverrideUrlLoading(WebView view, String url) {
-                    // Внешние схемы (mailto:, tel:, intent:) отдаём системе.
-                    if (url != null && !url.startsWith("http://") && !url.startsWith("https://")
-                            && !url.startsWith("about:") && !url.startsWith("blob:") && !url.startsWith("data:")) {
+                    if (url == null) return true;
+                    // Only the Wyre server origin stays inside the WebView.
+                    if (isServerUrl(url)) return false;
+                    if (url.startsWith("http://") || url.startsWith("https://")) {
+                        // External links open in the system browser: the bridge is
+                        // never exposed to third-party pages.
                         try {
                             startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(url)));
                         } catch (Exception ignored) {
                         }
                         return true;
                     }
-                    return false;
+                    if (url.startsWith("about:") || url.startsWith("blob:") || url.startsWith("data:")) return false;
+                    // External schemes (mailto:, tel:, intent:) go to the system.
+                    try {
+                        startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(url)));
+                    } catch (Exception ignored) {
+                    }
+                    return true;
                 }
 
                 @SuppressWarnings("deprecation")
@@ -359,7 +412,7 @@ public class MainActivity extends Activity {
                 public void onReceivedError(WebView view, int errorCode, String description, String failingUrl) {
                     // Показываем спокойный офлайн-экран только когда недоступен
                     // сам сервер Wyre, а не отдельный подресурс.
-                    if (failingUrl != null && failingUrl.startsWith(serverUrl)
+                    if (isServerUrl(failingUrl)
                             && (errorCode == ERROR_HOST_LOOKUP
                                 || errorCode == ERROR_CONNECT
                                 || errorCode == ERROR_TIMEOUT
@@ -432,7 +485,7 @@ public class MainActivity extends Activity {
 
         root.addView(webView, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
-        if (webView.getUrl() == null || !webView.getUrl().startsWith(serverUrl)) {
+        if (webView.getUrl() == null || !isServerUrl(webView.getUrl())) {
             webView.loadUrl(serverUrl);
         }
         openPendingLink();

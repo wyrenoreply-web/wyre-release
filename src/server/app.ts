@@ -1,5 +1,6 @@
 import { createServer as createHttpServer } from 'node:http';
 import { createServer as createHttpsServer } from 'node:https';
+import { existsSync } from 'node:fs';
 import { networkInterfaces } from 'node:os';
 import path from 'node:path';
 import express, { type NextFunction, type Request, type Response } from 'express';
@@ -66,7 +67,6 @@ async function start() {
   await ensureServiceAccounts();
 
   const app = express();
-  let closeFrontend = async () => undefined;
   if (env.TRUST_PROXY) app.set('trust proxy', 1);
   app.disable('x-powered-by');
   app.use((_req, res, next) => {
@@ -114,17 +114,8 @@ async function start() {
       next(error);
     }
   });
-  app.get('/auth/qr', async (req, res) => {
-    try {
-      await loginWithQrToken(req.query.token, res, { userAgent: req.get('user-agent'), ip: req.ip, device: (req as DeviceRequest).device });
-      res.redirect('/');
-    } catch (error) {
-      const normalized = normalizeError(error);
-      res.redirect(`/?authError=${encodeURIComponent(normalized.message)}`);
-    }
-  });
-  // JSON variant used by the design client, which owns the /auth/qr route and
-  // must not be redirected away from its single-page shell.
+  // JSON variant only: the design client owns the /auth/qr route and must receive
+  // the SPA shell for GET /auth/qr?token=..., so there is no server-side GET handler.
   app.post('/api/auth/qr', async (req: UserRequest, res, next) => {
     try {
       assertSameOrigin(req);
@@ -190,16 +181,89 @@ async function start() {
   registerPushActionRoutes(app);
   registerYandexAuthRoutes(app);
 
-  if (env.NODE_ENV === 'production') {
-    const clientDir = path.resolve(process.cwd(), 'dist/client');
-    app.use(express.static(clientDir, { index: false }));
-    app.get('*path', (_req, res) => res.sendFile(path.join(clientDir, 'index.html')));
-  } else {
-    const { createServer: createViteServer } = await import('vite');
-    const vite = await createViteServer({ server: { middlewareMode: true }, appType: 'spa' });
-    closeFrontend = async () => { await vite.close(); };
-    app.use(vite.middlewares);
-  }
+  // The built web client is plain static files (design/dist by default:
+  // index.html + sw.js). There is no Vite middleware: the same server serves
+  // the API, sockets and the single-page app in every mode.
+  const clientDir = path.resolve(process.cwd(), env.CLIENT_DIST);
+  const indexFile = path.join(clientDir, 'index.html');
+  const NO_CACHE = 'no-cache';
+  app.use(express.static(clientDir, {
+    index: false,
+    setHeaders: (res, filePath) => {
+      const name = path.basename(filePath);
+      if (name === 'index.html' || name === 'sw.js') {
+        res.setHeader('Cache-Control', NO_CACHE);
+        return;
+      }
+      // Content-hashed bundles (Vite /assets/* or hash-in-name) never change in place.
+      const relative = path.relative(clientDir, filePath).split(path.sep).join('/');
+      if (/^assets\//.test(relative) || /\.[0-9a-f]{8,}\./i.test(name)) {
+        res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+        return;
+      }
+      res.setHeader('Cache-Control', NO_CACHE);
+    },
+  }));
+
+  // Unknown backend paths stay JSON 404s instead of falling into the SPA shell.
+  const isBackendPath = (pathname: string) =>
+    /^\/(api|uploads|socket\.io)(\/|$)/.test(pathname) || /^\/auth\/yandex(\/|$)/.test(pathname);
+  app.use((req, res, next) => {
+    if (!isBackendPath(req.path)) {
+      next();
+      return;
+    }
+    res.status(404).json({ error: { message: 'Не найдено', code: 'NOT_FOUND' } });
+  });
+
+  // Read-only update feed for the desktop and Android shells: no auth, no
+  // directory listing, only installer/manifest file types. Registered before
+  // the SPA fallback so /updates never resolves to index.html.
+  const updatesDir = path.resolve(process.cwd(), env.UPDATES_DIR);
+  const UPDATE_FILE = /\.(exe|yml|apk|json|blockmap)$/i;
+  app.use('/updates', (req, res, next) => {
+    if (req.method !== 'GET' && req.method !== 'HEAD') {
+      res.status(405).json({ error: { message: 'Метод не поддерживается', code: 'METHOD_NOT_ALLOWED' } });
+      return;
+    }
+    let requested: string;
+    try {
+      requested = decodeURIComponent(req.path);
+    } catch {
+      res.status(404).json({ error: { message: 'Не найдено', code: 'NOT_FOUND' } });
+      return;
+    }
+    if (requested.includes('\0') || requested.split(/[\\/]/).some((segment) => segment === '..') || !UPDATE_FILE.test(requested)) {
+      res.status(404).json({ error: { message: 'Не найдено', code: 'NOT_FOUND' } });
+      return;
+    }
+    next();
+  }, express.static(updatesDir, {
+    index: false,
+    dotfiles: 'deny',
+    redirect: false,
+    setHeaders: (res, filePath) => {
+      const name = path.basename(filePath).toLowerCase();
+      // Manifests must always be fresh; installers and APKs may be cached briefly.
+      res.setHeader('Cache-Control', name === 'latest.yml' || name === 'latest.json' ? 'no-store' : 'no-cache');
+    },
+  }), (_req, res) => {
+    res.status(404).json({ error: { message: 'Не найдено', code: 'NOT_FOUND' } });
+  });
+
+  // SPA fallback for GET navigations, including /auth/qr?token= and /auth/magic-link.
+  app.get('*path', (_req, res, next) => {
+    if (!existsSync(indexFile)) {
+      res.status(503).type('text/plain').send('Клиент Wyre не собран: нет index.html в CLIENT_DIST');
+      return;
+    }
+    res.setHeader('Cache-Control', NO_CACHE);
+    // The client directory itself may live under a dot-prefixed path (e.g. a
+    // test fixture); the file path is fixed by the server, not by the request.
+    res.sendFile(indexFile, { dotfiles: 'allow' }, (error) => {
+      if (error) next(error);
+    });
+  });
 
   app.use((error: unknown, _req: Request, res: Response, _next: NextFunction) => {
     const normalized = normalizeError(error);
@@ -298,7 +362,6 @@ async function start() {
     databaseEvents.off('change', notifyRealtime);
     io.close();
     server.close();
-    await closeFrontend();
     await closeDatabase();
   };
   process.once('SIGINT', () => void shutdown().finally(() => process.exit(0)));

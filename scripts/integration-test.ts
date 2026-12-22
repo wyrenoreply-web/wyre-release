@@ -5,6 +5,7 @@ import { once } from 'node:events';
 import { createServer } from 'node:http';
 import { createServer as createHttpsServer } from 'node:https';
 import { generate as generateCertificate } from 'selfsigned';
+import { mkdirSync, writeFileSync } from 'node:fs';
 import { rm } from 'node:fs/promises';
 import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -22,6 +23,8 @@ const baseUrl = `https://127.0.0.1:${port}`;
 const uploadDir = path.resolve(process.cwd(), '.integration-uploads');
 const embeddedDataDir = path.resolve(process.cwd(), '.integration-mongodb');
 const tlsDir = path.resolve(process.cwd(), '.integration-tls');
+const clientFixtureDir = path.resolve(process.cwd(), '.integration-client');
+const updatesFixtureDir = path.resolve(process.cwd(), '.integration-updates');
 const mongoBinaryDir = path.resolve(process.cwd(), 'data/mongodb-binaries');
 let server: ChildProcessWithoutNullStreams | null = null;
 let output = '';
@@ -1950,8 +1953,12 @@ async function run() {
     await rpc(aliceCookie, 'mutation', 'wyre.setNewDeviceApproval', { enabled: false });
 
     const qrLogin = await rpc<{ token: string; url: string }>(aliceCookie, 'mutation', 'wyre.createQrLogin');
-    const qrResponse = await fetch(`${baseUrl}/auth/qr?token=${encodeURIComponent(qrLogin.token)}`, { redirect: 'manual', headers: { 'User-Agent': 'Mozilla/5.0 (Linux; Android 14) Chrome/125.0' } });
-    assert.equal(qrResponse.status, 302);
+    const qrResponse = await fetch(`${baseUrl}/api/auth/qr`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'User-Agent': 'Mozilla/5.0 (Linux; Android 14) Chrome/125.0' },
+      body: JSON.stringify({ token: qrLogin.token }),
+    });
+    assert.equal(qrResponse.status, 200);
     const qrCookie = (typeof qrResponse.headers.getSetCookie === 'function' ? qrResponse.headers.getSetCookie() : [qrResponse.headers.get('set-cookie') ?? ''])
       .map((value) => value.split(';')[0])
       .find((value) => value.startsWith('wyre_session='));
@@ -1974,8 +1981,13 @@ async function run() {
     );
     const qrSessions = await rpc<{ current: boolean; device: string }[]>(aliceCookie, 'query', 'wyre.activeSessions');
     assert.ok(qrSessions.some((session) => !session.current && /Android · Chrome/i.test(session.device)));
-    const reusedQr = await fetch(`${baseUrl}/auth/qr?token=${encodeURIComponent(qrLogin.token)}`, { redirect: 'manual' });
-    assert.match(reusedQr.headers.get('location') ?? '', /authError=/);
+    const reusedQr = await fetch(`${baseUrl}/api/auth/qr`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ token: qrLogin.token }),
+    });
+    assert.equal(reusedQr.status, 400);
+    assert.match(await reusedQr.text(), /QR-код недействителен/);
 
     // Web push: subscription is bound to the session, the server decides delivery
     // and gone endpoints are dropped automatically.
@@ -2552,7 +2564,23 @@ async function run() {
     // Prompt-injection guard: the image marker is parsed from the assistant's
     // own reply only — a user message cannot trigger image generation directly.
 
-    // The production bundle must boot and serve the built SPA too.
+    // The production bundle must boot and serve the built SPA too. The client
+    // directory is a throwaway fixture with the same shape as design/dist
+    // (single index.html, sw.js, hashed assets).
+    await removeTempDir(clientFixtureDir);
+    mkdirSync(path.join(clientFixtureDir, 'assets'), { recursive: true });
+    writeFileSync(path.join(clientFixtureDir, 'index.html'), '<!doctype html><html><body><div id="root"></div><script>window.__wyreShell="design-fixture"</script></body></html>');
+    writeFileSync(path.join(clientFixtureDir, 'sw.js'), 'self.addEventListener("fetch", () => {});');
+    writeFileSync(path.join(clientFixtureDir, 'assets', 'app-a1b2c3d4.js'), 'console.log("asset");');
+    await removeTempDir(updatesFixtureDir);
+    mkdirSync(path.join(updatesFixtureDir, 'windows'), { recursive: true });
+    mkdirSync(path.join(updatesFixtureDir, 'android'), { recursive: true });
+    writeFileSync(path.join(updatesFixtureDir, 'windows', 'latest.yml'), 'version: 1.0.1\npath: Wyre-Setup-1.0.1.exe\nfiles:\n  - url: Wyre-Setup-1.0.1.exe\n    sha512: fixture\n    size: 15\n');
+    writeFileSync(path.join(updatesFixtureDir, 'windows', 'Wyre-Setup-1.0.1.exe'), 'installer-bytes');
+    writeFileSync(path.join(updatesFixtureDir, 'windows', 'Wyre-Setup-1.0.1.exe.blockmap'), 'blockmap');
+    writeFileSync(path.join(updatesFixtureDir, 'android', 'latest.json'), JSON.stringify({ versionName: '1.1', versionCode: 2, url: 'Wyre-1.1.apk', sha256: 'abc', size: 10, mandatory: false, notes: 'fixture' }));
+    writeFileSync(path.join(updatesFixtureDir, 'android', 'Wyre-1.1.apk'), 'apk-bytes');
+    writeFileSync(path.join(updatesFixtureDir, 'note.txt'), 'must not be served');
     const developmentServer = server;
     developmentServer.kill('SIGTERM');
     await once(developmentServer, 'exit');
@@ -2576,6 +2604,8 @@ async function run() {
         YANDEX_CLIENT_ID: 'integration-client-id',
         YANDEX_CLIENT_SECRET: 'integration-client-secret',
         UPLOAD_DIR: uploadDir,
+        CLIENT_DIST: clientFixtureDir,
+        UPDATES_DIR: updatesFixtureDir,
       },
       stdio: ['ignore', 'pipe', 'pipe'],
     });
@@ -2585,7 +2615,63 @@ async function run() {
     await waitForServer();
     const productionPage = await fetch(`${baseUrl}/`);
     assert.equal(productionPage.status, 200);
-    assert.match(await productionPage.text(), /<div id="root"><\/div>/);
+    assert.match(productionPage.headers.get('cache-control') ?? '', /no-cache/);
+    assert.match(await productionPage.text(), /design-fixture/);
+    const swResponse = await fetch(`${baseUrl}/sw.js`);
+    assert.equal(swResponse.status, 200);
+    assert.match(swResponse.headers.get('cache-control') ?? '', /no-cache/);
+    const assetResponse = await fetch(`${baseUrl}/assets/app-a1b2c3d4.js`);
+    assert.equal(assetResponse.status, 200);
+    assert.match(assetResponse.headers.get('cache-control') ?? '', /immutable/);
+    // GET /auth/qr belongs to the SPA shell; the JSON login lives on POST /api/auth/qr.
+    const qrShell = await fetch(`${baseUrl}/auth/qr?token=x`);
+    assert.equal(qrShell.status, 200);
+    assert.match(qrShell.headers.get('content-type') ?? '', /text\/html/);
+    assert.match(await qrShell.text(), /design-fixture/);
+    const unknownSpa = await fetch(`${baseUrl}/chats/unknown?x=1`);
+    assert.equal(unknownSpa.status, 200);
+    assert.match(await unknownSpa.text(), /design-fixture/);
+    const unknownApi = await fetch(`${baseUrl}/api/does-not-exist`);
+    assert.equal(unknownApi.status, 404);
+    assert.match(unknownApi.headers.get('content-type') ?? '', /application\/json/);
+    const unknownUploads = await fetch(`${baseUrl}/uploads/nope.png`);
+    assert.equal(unknownUploads.status, 404);
+    assert.doesNotMatch(await unknownUploads.text(), /design-fixture/);
+    const healthStill = await fetch(`${baseUrl}/api/health`);
+    assert.equal(healthStill.status, 200);
+    // Update feed: manifests no-store, installers/APKs without auth, other files
+    // and traversal blocked, no directory listing, writes rejected.
+    const updateYml = await fetch(`${baseUrl}/updates/windows/latest.yml`);
+    assert.equal(updateYml.status, 200);
+    assert.match(updateYml.headers.get('cache-control') ?? '', /no-store/);
+    assert.match(await updateYml.text(), /version: 1\.0\.1/);
+    const updateJson = await fetch(`${baseUrl}/updates/android/latest.json`);
+    assert.equal(updateJson.status, 200);
+    assert.match(updateJson.headers.get('cache-control') ?? '', /no-store/);
+    const updateExe = await fetch(`${baseUrl}/updates/windows/Wyre-Setup-1.0.1.exe`);
+    assert.equal(updateExe.status, 200);
+    assert.equal(await updateExe.text(), 'installer-bytes');
+    const updateApk = await fetch(`${baseUrl}/updates/android/Wyre-1.1.apk`);
+    assert.equal(updateApk.status, 200);
+    const updateTxt = await fetch(`${baseUrl}/updates/note.txt`);
+    assert.equal(updateTxt.status, 404);
+    const updateListing = await fetch(`${baseUrl}/updates/windows/`);
+    assert.equal(updateListing.status, 404);
+    // Encoded slash keeps the dot-segments intact through URL normalization.
+    const updateTraversal = await fetch(`${baseUrl}/updates/%2e%2e%2fpackage.json`);
+    assert.equal(updateTraversal.status, 404);
+    assert.doesNotMatch(await updateTraversal.text(), /sandbox|wyre-desktop/);
+    const updateEncodedTraversal = await fetch(`${baseUrl}/updates/windows/..%2f..%2fpackage.json`);
+    assert.equal(updateEncodedTraversal.status, 404);
+    const updatePost = await fetch(`${baseUrl}/updates/windows/latest.yml`, { method: 'POST' });
+    assert.equal(updatePost.status, 405);
+    const prodQr = await rpc<{ token: string }>(aliceCookie, 'mutation', 'wyre.createQrLogin');
+    const prodQrLogin = await fetch(`${baseUrl}/api/auth/qr`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ token: prodQr.token }),
+    });
+    assert.equal(prodQrLogin.status, 200);
     const oauthStart = await fetch(`${baseUrl}/auth/yandex`, { redirect: 'manual' });
     assert.equal(oauthStart.status, 302);
     const authorizeUrl = new URL(oauthStart.headers.get('location') ?? '');
@@ -2632,6 +2718,8 @@ async function run() {
     await removeTempDir(uploadDir);
     await removeTempDir(embeddedDataDir);
     await removeTempDir(tlsDir);
+    await removeTempDir(clientFixtureDir);
+    await removeTempDir(updatesFixtureDir);
   }
 }
 

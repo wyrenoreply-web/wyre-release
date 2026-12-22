@@ -48,8 +48,14 @@ mobile-android/.gradle/
 mobile-android/build/
 mobile-android/app/build/
 mobile-android/wyre.keystore
+mobile-android/keystore.properties
 mobile-android/app/google-services.json
 mobile-android/local.properties
+*.jks
+*.keystore
+
+# Self-hosted update feed (installers, APKs, manifests)
+updates/
 
 # User data backups
 uploads-backup-*/

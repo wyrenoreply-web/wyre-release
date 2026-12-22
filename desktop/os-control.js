@@ -67,6 +67,16 @@ async function inject(event, bounds) {
     } else if (event.type === 'key_down' && event.key) {
       const mapped = resolveKey(event.key);
       if (mapped) await lib.keyboard.pressKey(mapped);
+    } else if (event.type === 'key_up' && event.key) {
+      const mapped = resolveKey(event.key);
+      if (mapped) await lib.keyboard.releaseKey(mapped);
+    } else if (event.type === 'wheel' && event.deltaY != null) {
+      const delta = Number(event.deltaY);
+      if (!Number.isFinite(delta) || delta === 0) return false;
+      // ~120 px per wheel notch, clamped so a burst cannot flood the queue.
+      const steps = Math.max(1, Math.min(15, Math.round(Math.abs(delta) / 120)));
+      if (delta > 0) await lib.mouse.scrollDown(steps);
+      else await lib.mouse.scrollUp(steps);
     }
     return true;
   } catch {
