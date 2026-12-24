@@ -67,7 +67,21 @@ async function resolveActionUser(rawToken: unknown): Promise<UserInfo | null> {
   if (!ObjectId.isValid(record.userId)) return null;
   const user = await dbUsers.findOne({ _id: new ObjectId(record.userId) });
   if (!user) return null;
-  return { id: user._id.toString(), email: user.email };
+  // The opaque action token was issued by an already verified session, so
+  // notification buttons (accept/decline call, reply, mark read) must not be
+  // blocked by the account's secondary factors (PIN, TOTP, additional
+  // password, device approval) that a cookie-less request cannot provide.
+  return {
+    id: user._id.toString(),
+    email: user.email,
+    totpVerified: true,
+    pinVerified: true,
+    webauthnAccountVerified: true,
+    webauthnAppVerified: true,
+    additionalPasswordVerified: true,
+    deviceApproved: true,
+    appLocked: false,
+  };
 }
 
 export const pushActionMutations = {

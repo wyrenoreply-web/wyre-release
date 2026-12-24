@@ -2158,6 +2158,21 @@ async function run() {
     await rpc(bobCookie, 'mutation', 'wyre.unregisterFcmToken', { token: bobFcm1 });
     await rpc(bobCookie, 'mutation', 'wyre.unregisterFcmToken', { token: bobFcm2 });
 
+    // Notification action buttons work for accounts with PIN/secondary factors:
+    // the push-action token was issued by an already verified session.
+    const actionEmail = 'fcmaction@example.com';
+    const actionCookie = await register(actionEmail, 'Экшен', 'fcm_action_wyre');
+    await rpc(actionCookie, 'mutation', 'wyre.setPin', { pin: '2468' });
+    const actionUserId = (await rpc<{ userId: string }[]>(aliceCookie, 'query', 'wyre.searchPeople', { query: 'fcm_action_wyre' }))[0].userId;
+    const actionChat = await rpc<{ chatId: string }>(aliceCookie, 'mutation', 'wyre.openDirectChat', { peerId: actionUserId });
+    const fcmActionToken = await rpc<{ token: string }>(actionCookie, 'mutation', 'wyre.createPushActionToken', {});
+    const actionCall = await rpc<{ callId: string }>(aliceCookie, 'mutation', 'wyre.startCall', { chatId: actionChat.chatId, kind: 'audio' });
+    const actionAccept = await json<{ data?: { ok: boolean }; error?: { code: string } }>('/api/push-action/call', { token: fcmActionToken.token, callId: actionCall.callId, accept: true });
+    assert.equal(actionAccept.status, 200, JSON.stringify(actionAccept.body));
+    assert.equal((await rpc<{ status: string } | null>(actionCookie, 'query', 'wyre.callState'))?.status, 'active');
+    await rpc(actionCookie, 'mutation', 'wyre.leaveCall', { callId: actionCall.callId });
+    await rpc(aliceCookie, 'mutation', 'wyre.leaveCall', { callId: actionCall.callId });
+
     // Changing the login password revokes other sessions together with their
     // push subscriptions, while the current session keeps its own subscription.
     const pushyEmail = 'pushy@example.com';

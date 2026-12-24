@@ -127,6 +127,18 @@ public final class CallNotificationManager {
                 PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
     }
 
+    /**
+     * Android 12+ (enforced strictly on Android 15) requires the PendingIntent
+     * attached to a RemoteInput action to be MUTABLE, otherwise
+     * NotificationManager.notify() throws IllegalArgumentException and crashes
+     * the FCM service. Used only for the "Ответить" action.
+     */
+    private static PendingIntent remoteInputIntent(Context context, int requestCode, Intent intent) {
+        int flags = PendingIntent.FLAG_UPDATE_CURRENT;
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) flags |= PendingIntent.FLAG_MUTABLE;
+        return PendingIntent.getBroadcast(context, requestCode, intent, flags);
+    }
+
     /* ------------------------------------------------------------ incoming call */
 
     /** Shows the incoming-call notification once per callId (duplicate FCM pushes are ignored). */
@@ -224,7 +236,13 @@ public final class CallNotificationManager {
         }
 
         NotificationManager manager = (NotificationManager) context.getSystemService(Context.NOTIFICATION_SERVICE);
-        if (manager != null) manager.notify(CALL_NOTIFICATION_ID, builder.build());
+        if (manager != null) {
+            try {
+                manager.notify(CALL_NOTIFICATION_ID, builder.build());
+            } catch (Exception error) {
+                Log.e(TAG, "incoming call notify failed: " + error.getClass().getSimpleName());
+            }
+        }
         scheduleTimeout(context, callId);
         Log.i(TAG, "incoming call notification shown, video=" + video);
     }
@@ -337,7 +355,13 @@ public final class CallNotificationManager {
                 .setCategory(Notification.CATEGORY_MISSED_CALL);
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) builder.setPriority(Notification.PRIORITY_HIGH);
         NotificationManager manager = (NotificationManager) context.getSystemService(Context.NOTIFICATION_SERVICE);
-        if (manager != null) manager.notify(id, builder.build());
+        if (manager != null) {
+            try {
+                manager.notify(id, builder.build());
+            } catch (Exception error) {
+                Log.e(TAG, "missed call notify failed: " + error.getClass().getSimpleName());
+            }
+        }
     }
 
     /* ------------------------------------------------------------ messages */
@@ -373,7 +397,7 @@ public final class CallNotificationManager {
         reply.setAction(NotificationActionReceiver.ACTION_REPLY);
         reply.putExtra("chatId", chatId);
         reply.putExtra("notificationId", notificationId);
-        PendingIntent replyIntent = broadcastIntent(context, notificationId + 2, reply);
+        PendingIntent replyIntent = remoteInputIntent(context, notificationId + 2, reply);
 
         RemoteInput remoteInput = new RemoteInput.Builder(WyreFirebaseMessagingService.KEY_REPLY_TEXT)
                 .setLabel("Ответить")
@@ -404,8 +428,16 @@ public final class CallNotificationManager {
             builder.setPriority(Notification.PRIORITY_HIGH);
         }
         NotificationManager manager = (NotificationManager) context.getSystemService(Context.NOTIFICATION_SERVICE);
-        if (manager != null) manager.notify(notificationId, builder.build());
-        Log.i(TAG, "message notification shown, hasChat=" + !chatId.isEmpty());
+        if (manager != null) {
+            try {
+                manager.notify(notificationId, builder.build());
+                Log.i(TAG, "message notification shown, hasChat=" + !chatId.isEmpty());
+            } catch (Exception error) {
+                // Never let a notification failure crash the FCM service and
+                // take the whole process (and future pushes) down with it.
+                Log.e(TAG, "message notify failed: " + error.getClass().getSimpleName());
+            }
+        }
     }
 
     /* ------------------------------------------------------------ ongoing call */

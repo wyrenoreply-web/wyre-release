@@ -593,23 +593,30 @@ public class MainActivity extends Activity {
             getSharedPreferences(PREFS, MODE_PRIVATE).edit().putString(KEY_ACTION_TOKEN, token).apply();
         }
 
-        /** Отдаёт веб-приложению текущий FCM-токен для регистрации на сервере. */
+        /** Отдаёт веб-приложению актуальный FCM-токен для регистрации на сервере. */
         @android.webkit.JavascriptInterface
         public void requestFcmToken() {
-            String cached = getSharedPreferences(PREFS, MODE_PRIVATE).getString(KEY_FCM_TOKEN, "");
-            if (!cached.isEmpty()) {
-                evalJs("window.__wyreFcmToken && window.__wyreFcmToken(" + jsString(cached) + ")");
-                return;
-            }
+            final String cached = getSharedPreferences(PREFS, MODE_PRIVATE).getString(KEY_FCM_TOKEN, "");
             try {
+                // Always ask Firebase for the current token: a token cached by
+                // an older app version may already be dead (UNREGISTERED), and
+                // registering it again would loop forever.
                 com.google.firebase.messaging.FirebaseMessaging.getInstance().getToken()
                         .addOnSuccessListener(token -> {
+                            if (token == null || token.isEmpty()) return;
                             getSharedPreferences(PREFS, MODE_PRIVATE).edit().putString(KEY_FCM_TOKEN, token).apply();
                             evalJs("window.__wyreFcmToken && window.__wyreFcmToken(" + jsString(token) + ")");
+                        })
+                        .addOnFailureListener(error -> {
+                            if (cached.isEmpty()) return;
+                            evalJs("window.__wyreFcmToken && window.__wyreFcmToken(" + jsString(cached) + ")");
                         });
-            } catch (Exception ignored) {
+            } catch (Exception error) {
                 // Firebase не настроен (нет google-services.json) — фоновый
                 // push остаётся недоступен, это честное ограничение.
+                if (!cached.isEmpty()) {
+                    evalJs("window.__wyreFcmToken && window.__wyreFcmToken(" + jsString(cached) + ")");
+                }
             }
         }
     }
