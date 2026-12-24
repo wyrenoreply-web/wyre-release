@@ -1,9 +1,9 @@
 {
-  "versionName": "1.2",
-  "versionCode": 3,
-  "url": "Wyre-1.2.apk",
-  "sha256": "68ed26c1af5633a0c6a07cfe3eb095b82fe7e685cbb9327b5324a6fb7ee8639d",
-  "size": 2311377,
+  "versionName": "1.3",
+  "versionCode": 4,
+  "url": "Wyre-1.3.apk",
+  "sha256": "e013a535a70ab82a1d4f003b83c4b870983e11fe6dc560fd10e8f707c1df0698",
+  "size": 2325285,
   "mandatory": false,
   "notes": ""
 }

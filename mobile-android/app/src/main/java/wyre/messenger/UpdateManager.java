@@ -54,18 +54,16 @@ final class UpdateManager {
     }
 
     static void checkAndPrompt(final Activity activity) {
-        final SharedPreferences prefs = activity.getSharedPreferences(MainActivity.PREFS, Context.MODE_PRIVATE);
-        final String serverUrl = prefs.getString(MainActivity.KEY_SERVER, "");
-        final boolean trustSsl = prefs.getBoolean(MainActivity.KEY_TRUST_SSL, false);
-        if (serverUrl.isEmpty() || busy) return;
+        final String serverUrl = MainActivity.SERVER_URL;
+        if (busy) return;
         new Thread(() -> {
             try {
-                UpdateInfo info = fetch(serverUrl, trustSsl);
+                UpdateInfo info = fetch(serverUrl);
                 if (info == null) return;
                 if (info.versionCode <= BuildConfig.VERSION_CODE) return;
                 if (info.versionCode == lastPromptedVersionCode) return;
                 lastPromptedVersionCode = info.versionCode;
-                activity.runOnUiThread(() -> prompt(activity, serverUrl, trustSsl, info));
+                activity.runOnUiThread(() -> prompt(activity, serverUrl, info));
             } catch (Exception ignored) {
                 // Offline or malformed manifest: the next scheduled check will retry.
             }
@@ -82,9 +80,9 @@ final class UpdateManager {
         String notes = "";
     }
 
-    private static UpdateInfo fetch(String serverUrl, boolean trustSsl) throws Exception {
+    private static UpdateInfo fetch(String serverUrl) throws Exception {
         String manifestUrl = serverUrl.replaceAll("/+$", "") + "/updates/android/latest.json";
-        HttpURLConnection connection = Tls.open(manifestUrl, serverUrl, trustSsl);
+        HttpURLConnection connection = Tls.open(manifestUrl);
         try {
             connection.setRequestMethod("GET");
             connection.setRequestProperty("Accept", "application/json");
@@ -106,13 +104,13 @@ final class UpdateManager {
         }
     }
 
-    private static void prompt(final Activity activity, final String serverUrl, final boolean trustSsl, final UpdateInfo info) {
+    private static void prompt(final Activity activity, final String serverUrl, final UpdateInfo info) {
         if (activity.isFinishing() || activity.isDestroyed()) return;
         AlertDialog.Builder builder = new AlertDialog.Builder(activity);
         builder.setTitle("Доступно обновление Wyre " + info.versionName);
         String question = "Установить новую версию приложения?";
         builder.setMessage(info.notes.isEmpty() ? question : info.notes + "\n\n" + question);
-        builder.setPositiveButton("Обновить", (dialog, which) -> downloadAndInstall(activity, serverUrl, trustSsl, info));
+        builder.setPositiveButton("Обновить", (dialog, which) -> downloadAndInstall(activity, serverUrl, info));
         if (!info.mandatory) {
             builder.setNegativeButton("Позже", (dialog, which) -> lastPromptedVersionCode = -1);
         }
@@ -120,7 +118,7 @@ final class UpdateManager {
         builder.show();
     }
 
-    private static void downloadAndInstall(final Activity activity, final String serverUrl, final boolean trustSsl, final UpdateInfo info) {
+    private static void downloadAndInstall(final Activity activity, final String serverUrl, final UpdateInfo info) {
         if (busy) return;
         busy = true;
         final ProgressDialog progress = new ProgressDialog(activity);
@@ -140,7 +138,7 @@ final class UpdateManager {
                 part = new File(dir, "update.apk.part");
                 if (part.exists()) part.delete();
                 String apkUrl = resolveApkUrl(serverUrl, info.url);
-                HttpURLConnection connection = Tls.open(apkUrl, serverUrl, trustSsl);
+                HttpURLConnection connection = Tls.open(apkUrl);
                 try {
                     connection.setRequestMethod("GET");
                     int code = connection.getResponseCode();

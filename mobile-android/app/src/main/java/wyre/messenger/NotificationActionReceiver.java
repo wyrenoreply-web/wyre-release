@@ -5,6 +5,7 @@ import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
+import android.util.Log;
 
 import java.io.OutputStream;
 import java.net.HttpURLConnection;
@@ -20,10 +21,11 @@ public class NotificationActionReceiver extends BroadcastReceiver {
     public static final String ACTION_READ = "wyre.messenger.ACTION_READ";
     public static final String ACTION_REPLY = "wyre.messenger.ACTION_REPLY";
     public static final String ACTION_CALL = "wyre.messenger.ACTION_CALL";
+    private static final String TAG = "WyrePush";
 
     @Override
     public void onReceive(Context context, Intent intent) {
-        String action = intent.getAction();
+        String action = intent == null ? null : intent.getAction();
         if (action == null) return;
 
         int notificationId = intent.getIntExtra("notificationId", -1);
@@ -31,13 +33,38 @@ public class NotificationActionReceiver extends BroadcastReceiver {
         if (manager != null && notificationId != -1) manager.cancel(notificationId);
 
         final PendingResult result = goAsync();
+        final Context app = context.getApplicationContext();
         new Thread(() -> {
             try {
-                SharedPreferences prefs = context.getSharedPreferences(MainActivity.PREFS, Context.MODE_PRIVATE);
-                String serverUrl = prefs.getString(MainActivity.KEY_SERVER, "");
+                SharedPreferences prefs = app.getSharedPreferences(MainActivity.PREFS, Context.MODE_PRIVATE);
+                String serverUrl = MainActivity.SERVER_URL;
                 String actionToken = prefs.getString(MainActivity.KEY_ACTION_TOKEN, "");
-                if (serverUrl.isEmpty() || actionToken.isEmpty()) return;
 
+                if (ACTION_CALL.equals(action)) {
+                    String callId = intent.getStringExtra("callId");
+                    if (callId == null || callId.isEmpty()) return;
+                    boolean accept = intent.getBooleanExtra("accept", false);
+                    // Drop the ring immediately, even before the network answers.
+                    CallNotificationManager.cancelIncomingCall(app, callId, accept ? "answered" : "declined");
+                    if (!actionToken.isEmpty()) {
+                        String body = "{\"token\":\"" + escape(actionToken) + "\",\"callId\":\"" + escape(callId)
+                                + "\",\"accept\":" + accept + "}";
+                        post(serverUrl, "/api/push-action/call", body);
+                    }
+                    if (accept) {
+                        // Open the app: it joins the call from wyre.callState. If the
+                        // push-action request failed, the web client accepts again
+                        // with the session cookie (acceptCall is idempotent).
+                        Intent open = new Intent(app, MainActivity.class);
+                        open.setFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP);
+                        open.putExtra("callId", callId);
+                        open.putExtra("autoAccept", true);
+                        app.startActivity(open);
+                    }
+                    return;
+                }
+
+                if (actionToken.isEmpty()) return;
                 String endpoint;
                 String body;
                 if (ACTION_READ.equals(action)) {
@@ -52,21 +79,14 @@ public class NotificationActionReceiver extends BroadcastReceiver {
                     endpoint = "/api/push-action/reply";
                     body = "{\"token\":\"" + escape(actionToken) + "\",\"chatId\":\"" + escape(chatId)
                             + "\",\"text\":\"" + escape(text.toString()) + "\"}";
-                } else if (ACTION_CALL.equals(action)) {
-                    String callId = intent.getStringExtra("callId");
-                    if (callId == null || callId.isEmpty()) return;
-                    boolean accept = intent.getBooleanExtra("accept", false);
-                    endpoint = "/api/push-action/call";
-                    body = "{\"token\":\"" + escape(actionToken) + "\",\"callId\":\"" + escape(callId)
-                            + "\",\"accept\":" + accept + "}";
                 } else {
                     return;
                 }
-
-                post(serverUrl, endpoint, body, prefs.getBoolean(MainActivity.KEY_TRUST_SSL, false));
-            } catch (Exception ignored) {
+                post(serverUrl, endpoint, body);
+            } catch (Exception error) {
                 // A failed notification action is simply dropped; the user can
                 // always act inside the app.
+                Log.w(TAG, "notification action failed: " + error.getClass().getSimpleName());
             } finally {
                 result.finish();
             }
@@ -79,11 +99,9 @@ public class NotificationActionReceiver extends BroadcastReceiver {
         return results.getCharSequence(WyreFirebaseMessagingService.KEY_REPLY_TEXT);
     }
 
-    private static void post(String serverUrl, String endpoint, String jsonBody, boolean trustSsl) throws Exception {
-        // Same narrow TLS policy as the WebView: self-signed trust only for the
-        // configured server host, never accept-all.
+    private static void post(String serverUrl, String endpoint, String jsonBody) throws Exception {
         String url = serverUrl + endpoint;
-        HttpURLConnection connection = Tls.open(url, serverUrl, trustSsl);
+        HttpURLConnection connection = Tls.open(url);
         try {
             connection.setRequestMethod("POST");
             connection.setDoOutput(true);
@@ -92,7 +110,8 @@ public class NotificationActionReceiver extends BroadcastReceiver {
             try (OutputStream output = connection.getOutputStream()) {
                 output.write(bytes);
             }
-            connection.getResponseCode();
+            int code = connection.getResponseCode();
+            Log.i(TAG, "push-action response=" + code);
         } finally {
             connection.disconnect();
         }

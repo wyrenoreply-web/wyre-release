@@ -153,6 +153,9 @@ export async function createSession(
     deviceApproved: trusted ? true : (!approvalRequired || approvedSessionCount === 0),
     additionalPasswordVerified: trusted,
     additionalPasswordAttempts: 0,
+    // A fresh session is never locked: the app lock is opt-in and only an
+    // explicit wyre.lockApp call may freeze it.
+    appLocked: false,
   });
   if (metadata.device) await associateDevice(metadata.device.id, userId);
   res.cookie(SESSION_COOKIE, rawToken, {

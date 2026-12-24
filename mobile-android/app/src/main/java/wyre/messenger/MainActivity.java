@@ -53,9 +53,10 @@ import android.widget.Toast;
 public class MainActivity extends Activity {
 
     public static final String PREFS = "wyre";
-    public static final String KEY_SERVER = "server_url";
-    public static final String KEY_TRUST_SSL = "trust_ssl";
+    public static final String SERVER_URL = "https://wyre.us.ci";
     public static final String KEY_BIOMETRIC = "biometric_lock";
+    /** Set once the user explicitly chose the lock state (migration marker). */
+    public static final String KEY_BIOMETRIC_SET = "biometric_lock_set";
     public static final String KEY_ACTION_TOKEN = "push_action_token";
     public static final String KEY_FCM_TOKEN = "fcm_token";
     private static final int REQUEST_PERMS = 1;
@@ -65,6 +66,15 @@ public class MainActivity extends Activity {
     /** Повторная блокировка после стольких миллисекунд в фоне. */
     private static final long LOCK_IDLE_MS = 60_000;
 
+    private static volatile MainActivity instance;
+    private static volatile boolean resumed = false;
+
+    /** True when the WebView app is on screen and its socket is expected to be live. */
+    public static boolean isWebAppVisible() {
+        MainActivity current = instance;
+        return current != null && resumed && current.pageLoaded && current.webView != null;
+    }
+
     private final Handler handler = new Handler(Looper.getMainLooper());
     private float density = 1f;
 
@@ -72,7 +82,6 @@ public class MainActivity extends Activity {
     private WebView webView;
     private LinearLayout errorOverlay;
     private String serverUrl;
-    private boolean trustSsl;
     private ValueCallback<Uri[]> fileChooserCallback;
     private boolean doubleBackToExit = false;
     private long lastPausedAt = 0;
@@ -80,14 +89,17 @@ public class MainActivity extends Activity {
     private String pendingJsAuthCallback = null;
     private String pendingOpenChat = null;
     private String pendingOpenCall = null;
+    private boolean pendingAcceptCall = false;
+    private boolean pageLoaded = false;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        instance = this;
         density = getResources().getDisplayMetrics().density;
-        SharedPreferences prefs = getSharedPreferences(PREFS, MODE_PRIVATE);
-        serverUrl = prefs.getString(KEY_SERVER, "");
-        trustSsl = prefs.getBoolean(KEY_TRUST_SSL, false);
+        serverUrl = SERVER_URL;
+        CallNotificationManager.createChannels(this);
+        migrateAppLockDefault();
 
         root = new FrameLayout(this);
         root.setBackgroundColor(getResources().getColor(R.color.wyre_bg));
@@ -106,6 +118,22 @@ public class MainActivity extends Activity {
         UpdateManager.schedule(this, handler);
     }
 
+    /**
+     * Older builds defaulted the native app lock to ON, so it engaged by itself
+     * on the first launch after install/update. The lock is opt-in now: the
+     * first start of this version resets the unset/old default to OFF once and
+     * remembers that the user has not chosen it yet.
+     */
+    private void migrateAppLockDefault() {
+        SharedPreferences prefs = getSharedPreferences(PREFS, MODE_PRIVATE);
+        if (!prefs.getBoolean(KEY_BIOMETRIC_SET, false)) {
+            prefs.edit()
+                    .putBoolean(KEY_BIOMETRIC, false)
+                    .putBoolean(KEY_BIOMETRIC_SET, true)
+                    .apply();
+        }
+    }
+
     /** True when the URL belongs to the configured Wyre server origin (scheme, host, port). */
     private boolean isServerUrl(String url) {
         if (url == null || serverUrl == null || serverUrl.isEmpty()) return false;
@@ -121,20 +149,6 @@ public class MainActivity extends Activity {
         } catch (Exception error) {
             return false;
         }
-    }
-
-    /** Self-signed certificate error: untrusted authority on a single self-issued certificate. */
-    @SuppressWarnings("deprecation")
-    private static boolean isSelfSignedError(SslError error) {
-        if (error == null || error.getPrimaryError() != SslError.SSL_UNTRUSTED) return false;
-        android.net.http.SslCertificate cert = error.getCertificate();
-        if (cert == null) return false;
-        android.net.http.SslCertificate.DName issuedBy = cert.getIssuedBy();
-        android.net.http.SslCertificate.DName issuedTo = cert.getIssuedTo();
-        if (issuedBy == null || issuedTo == null) return false;
-        String by = issuedBy.getDName();
-        String to = issuedTo.getDName();
-        return by != null && by.equals(to);
     }
 
     private void requestCallPermissions() {
@@ -161,7 +175,16 @@ public class MainActivity extends Activity {
         String chat = intent.getStringExtra("chat");
         String call = intent.getStringExtra("callId");
         if (chat != null && !chat.isEmpty()) pendingOpenChat = chat;
-        if (call != null && !call.isEmpty()) pendingOpenCall = call;
+        boolean autoAccept = intent.getBooleanExtra("autoAccept", false);
+        if (call != null && !call.isEmpty()) {
+            pendingOpenCall = call;
+            pendingAcceptCall = autoAccept;
+            if (autoAccept) {
+                // Answer tapped in the notification: drop the ring immediately;
+                // the web client accepts the call right after loading.
+                CallNotificationManager.cancelIncomingCall(this, call, "answered");
+            }
+        }
     }
 
     @Override
@@ -174,15 +197,23 @@ public class MainActivity extends Activity {
     /** Открывает отложенную ссылку, как только WebView загрузил приложение. */
     private void openPendingLink() {
         if (webView == null) return;
-        if (pendingOpenChat != null) {
+        if (pendingOpenChat != null && !pendingOpenChat.isEmpty()) {
             String target = serverUrl + "/?chat=" + Uri.encode(pendingOpenChat);
             pendingOpenChat = null;
             pendingOpenCall = null;
+            pendingAcceptCall = false;
+            pageLoaded = false;
             webView.loadUrl(target);
-        } else if (pendingOpenCall != null) {
+        } else if (pendingOpenCall != null && !pendingOpenCall.isEmpty()) {
+            if (!pageLoaded) return;
+            String callId = pendingOpenCall;
+            boolean accept = pendingAcceptCall;
             pendingOpenCall = null;
-            // Экран звонка рисует само приложение из wyre.callState.
-            webView.loadUrl(serverUrl);
+            pendingAcceptCall = false;
+            // Экран звонка рисует само приложение из wyre.callState; для
+            // принятия из уведомления дополнительно просим клиент принять звонок.
+            evalJs("window.__wyreNativeCallIntent && window.__wyreNativeCallIntent("
+                    + jsString(callId) + ", " + accept + ")");
         }
     }
 
@@ -250,42 +281,21 @@ public class MainActivity extends Activity {
         box.addView(subtitle, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
-        TextView label = new TextView(this);
-        label.setText("Адрес сервера");
-        label.setTextColor(getResources().getColor(R.color.wyre_muted));
-        label.setTextSize(12);
-        label.setTypeface(Typeface.DEFAULT_BOLD);
-        label.setPadding(0, 0, 0, dp(6));
-        box.addView(label, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-
-        EditText input = new EditText(this);
-        input.setHint("https://wyre.example.com");
-        input.setText(serverUrl);
-        input.setTextColor(getResources().getColor(R.color.wyre_text));
-        input.setHintTextColor(getResources().getColor(R.color.wyre_muted));
-        input.setInputType(InputType.TYPE_TEXT_VARIATION_URI);
-        input.setBackground(fieldBackground());
-        input.setPadding(dp(14), dp(12), dp(14), dp(12));
-        input.setTextSize(14);
-        box.addView(input, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-
-        CheckBox trust = new CheckBox(this);
-        trust.setText("Доверять самоподписанному сертификату сервера (только для локальной сети)");
-        trust.setTextColor(getResources().getColor(R.color.wyre_muted));
-        trust.setTextSize(12);
-        trust.setChecked(trustSsl);
-        trust.setPadding(0, dp(10), 0, dp(6));
-        box.addView(trust, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        TextView address = new TextView(this);
+        address.setText("Сервер: " + SERVER_URL);
+        address.setTextColor(getResources().getColor(R.color.wyre_muted));
+        address.setTextSize(12);
+        address.setPadding(0, dp(4), 0, dp(18));
+        address.setGravity(Gravity.CENTER);
+        box.addView(address, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
         SharedPreferences prefsForSettings = getSharedPreferences(PREFS, MODE_PRIVATE);
         CheckBox biometric = new CheckBox(this);
         biometric.setText("Биометрический замок приложения (отпечаток, лицо или код блокировки)");
         biometric.setTextColor(getResources().getColor(R.color.wyre_muted));
         biometric.setTextSize(12);
-        biometric.setChecked(prefsForSettings.getBoolean(KEY_BIOMETRIC, true));
+        biometric.setChecked(prefsForSettings.getBoolean(KEY_BIOMETRIC, false));
         biometric.setPadding(0, dp(0), 0, dp(18));
         box.addView(biometric, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
@@ -297,18 +307,9 @@ public class MainActivity extends Activity {
         save.setBackground(accentButtonBackground());
         save.setPadding(dp(16), dp(12), dp(16), dp(12));
         save.setOnClickListener(view -> {
-            String value = input.getText().toString().trim().replaceAll("/+$", "");
-            if (!value.isEmpty() && !value.startsWith("http")) value = "https://" + value;
-            if (!value.startsWith("https://") && !value.startsWith("http://")) {
-                Toast.makeText(this, "Введите адрес сервера, например https://192.168.1.7:3000", Toast.LENGTH_LONG).show();
-                return;
-            }
-            serverUrl = value;
-            trustSsl = trust.isChecked();
             getSharedPreferences(PREFS, MODE_PRIVATE).edit()
-                    .putString(KEY_SERVER, serverUrl)
-                    .putBoolean(KEY_TRUST_SSL, trustSsl)
                     .putBoolean(KEY_BIOMETRIC, biometric.isChecked())
+                    .putBoolean(KEY_BIOMETRIC_SET, true)
                     .apply();
             requestCallPermissions();
             showWebView();
@@ -372,15 +373,9 @@ public class MainActivity extends Activity {
             webView.setWebViewClient(new WebViewClient() {
                 @Override
                 public void onReceivedSslError(WebView view, SslErrorHandler handler, SslError error) {
-                    // Narrow self-signed trust: only the configured server origin,
-                    // only the "untrusted authority" error and only a self-signed
-                    // certificate. Anything else is rejected.
-                    if (trustSsl && error != null && isServerUrl(error.getUrl()) && isSelfSignedError(error)) {
-                        handler.proceed();
-                    } else {
-                        handler.cancel();
-                        Toast.makeText(MainActivity.this, "Сертификат сервера не является доверенным", Toast.LENGTH_LONG).show();
-                    }
+                    // Only the platform-trusted certificate is accepted.
+                    handler.cancel();
+                    Toast.makeText(MainActivity.this, "Сертификат сервера не является доверенным", Toast.LENGTH_LONG).show();
                 }
 
                 @SuppressWarnings("deprecation")
@@ -405,6 +400,17 @@ public class MainActivity extends Activity {
                     } catch (Exception ignored) {
                     }
                     return true;
+                }
+
+                @Override
+                public void onPageStarted(WebView view, String url, android.graphics.Bitmap favicon) {
+                    pageLoaded = false;
+                }
+
+                @Override
+                public void onPageFinished(WebView view, String url) {
+                    pageLoaded = true;
+                    openPendingLink();
                 }
 
                 @SuppressWarnings("deprecation")
@@ -486,6 +492,7 @@ public class MainActivity extends Activity {
         root.addView(webView, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         if (webView.getUrl() == null || !isServerUrl(webView.getUrl())) {
+            pageLoaded = false;
             webView.loadUrl(serverUrl);
         }
         openPendingLink();
@@ -504,12 +511,57 @@ public class MainActivity extends Activity {
     /** Мост window.WyreNative: биометрия, токен действий, FCM-токен. */
     public class WyreNativeBridge {
 
-        /** Системный экран блокировки доступен и замок приложения включён. */
+        /** Системный экран блокировки доступен и замок приложения включён пользователем. */
         @android.webkit.JavascriptInterface
         public boolean biometricAvailable() {
             KeyguardManager keyguard = getSystemService(KeyguardManager.class);
-            boolean enabled = getSharedPreferences(PREFS, MODE_PRIVATE).getBoolean(KEY_BIOMETRIC, true);
+            boolean enabled = getSharedPreferences(PREFS, MODE_PRIVATE).getBoolean(KEY_BIOMETRIC, false);
             return enabled && keyguard != null && keyguard.isKeyguardSecure();
+        }
+
+        /** На устройстве настроен замок экрана (отпечаток/лицо/PIN). */
+        @android.webkit.JavascriptInterface
+        public boolean deviceLockAvailable() {
+            KeyguardManager keyguard = getSystemService(KeyguardManager.class);
+            return keyguard != null && keyguard.isKeyguardSecure();
+        }
+
+        /** Замок приложения Wyre включён (по умолчанию выключен). */
+        @android.webkit.JavascriptInterface
+        public boolean appLockEnabled() {
+            return getSharedPreferences(PREFS, MODE_PRIVATE).getBoolean(KEY_BIOMETRIC, false);
+        }
+
+        /** Включает/выключает замок приложения; возвращает фактическое состояние. */
+        @android.webkit.JavascriptInterface
+        public boolean setAppLockEnabled(boolean enabled) {
+            if (enabled) {
+                KeyguardManager keyguard = getSystemService(KeyguardManager.class);
+                if (keyguard == null || !keyguard.isKeyguardSecure()) return false;
+            }
+            getSharedPreferences(PREFS, MODE_PRIVATE).edit()
+                    .putBoolean(KEY_BIOMETRIC, enabled)
+                    .putBoolean(KEY_BIOMETRIC_SET, true)
+                    .apply();
+            return enabled;
+        }
+
+        /** Запускает/останавливает foreground-сервис активного звонка. */
+        @android.webkit.JavascriptInterface
+        public void setCallActive(final boolean active, final boolean video) {
+            runOnUiThread(() -> CallService.setCallActive(MainActivity.this, active, video));
+        }
+
+        /** Убирает уведомление входящего звонка (ответ/отклонение внутри приложения). */
+        @android.webkit.JavascriptInterface
+        public void cancelCallNotification(final String callId) {
+            runOnUiThread(() -> CallNotificationManager.cancelIncomingCall(MainActivity.this, callId == null ? "" : callId, "answered"));
+        }
+
+        /** Открывает экран «Проверка уведомлений». */
+        @android.webkit.JavascriptInterface
+        public void openNotificationCheck() {
+            runOnUiThread(() -> startActivity(new Intent(MainActivity.this, NotificationCheckActivity.class)));
         }
 
         /** Показывает системное подтверждение блокировки устройства. */
@@ -566,10 +618,13 @@ public class MainActivity extends Activity {
 
     private void lockAppIfDue() {
         SharedPreferences prefs = getSharedPreferences(PREFS, MODE_PRIVATE);
-        if (!prefs.getBoolean(KEY_BIOMETRIC, true)) return;
+        if (!prefs.getBoolean(KEY_BIOMETRIC, false)) return;
         KeyguardManager keyguard = getSystemService(KeyguardManager.class);
         if (keyguard == null || !keyguard.isKeyguardSecure()) return;
-        if (lastPausedAt != 0 && System.currentTimeMillis() - lastPausedAt < LOCK_IDLE_MS) return;
+        // Only re-lock after the app actually spent time in the background:
+        // the first launch after install/update must never ask for a fingerprint.
+        if (lastPausedAt == 0) return;
+        if (System.currentTimeMillis() - lastPausedAt < LOCK_IDLE_MS) return;
         if (appLockShown) return;
         appLockShown = true;
         try {
@@ -663,6 +718,7 @@ public class MainActivity extends Activity {
         if (requestCode == REQUEST_UNLOCK_APP) {
             if (resultCode == RESULT_OK) {
                 appLockShown = false;
+                lastPausedAt = 0;
             } else {
                 // Отказались подтверждать — прячем приложение, данные остаются
                 // под замком до следующего открытия.
@@ -701,20 +757,28 @@ public class MainActivity extends Activity {
 
     @Override
     protected void onPause() {
+        resumed = false;
         lastPausedAt = System.currentTimeMillis();
-        if (webView != null) webView.onPause();
+        // The WebView is deliberately NOT paused: JS timers, the Socket.IO
+        // connection and WebRTC must keep running while the app is minimized,
+        // the screen is off or the activity is only paused by a call screen.
         super.onPause();
     }
 
     @Override
     protected void onResume() {
         super.onResume();
+        resumed = true;
         if (webView != null) webView.onResume();
         lockAppIfDue();
+        if (webView != null && pageLoaded) {
+            evalJs("window.__wyreNativeResume && window.__wyreNativeResume()");
+        }
     }
 
     @Override
     protected void onDestroy() {
+        if (instance == this) instance = null;
         if (webView != null) {
             webView.destroy();
             webView = null;

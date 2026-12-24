@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawn, spawnSync, type ChildProcessWithoutNullStreams } from 'node:child_process';
-import { createHash, createHmac, randomBytes } from 'node:crypto';
+import { createHash, createHmac, generateKeyPairSync, randomBytes } from 'node:crypto';
 import { once } from 'node:events';
 import { createServer } from 'node:http';
 import { createServer as createHttpsServer } from 'node:https';
@@ -17,6 +17,7 @@ import { generate as generateTotp } from 'otplib';
 const port = 43127;
 const transcriptionPort = 43128;
 const pushPort = 43129;
+const fcmPort = 43130;
 process.env.NODE_TLS_REJECT_UNAUTHORIZED = '0';
 
 const baseUrl = `https://127.0.0.1:${port}`;
@@ -34,6 +35,8 @@ let aiAssistantRequests = 0;
 let phishingRequests = 0;
 let pushDeliveries = 0;
 let pushGoneRequests = 0;
+const fcmRequests: { message: { token: string; data: Record<string, string>; notification?: unknown; android?: { priority?: string; ttl?: string } } }[] = [];
+let fcmOauthRequests = 0;
 
 type JsonResponse<T> = { status: number; body: T; cookie?: string; cookies: string[] };
 
@@ -211,6 +214,41 @@ async function run() {
   });
   await new Promise<void>((resolve) => pushServer.listen(pushPort, '127.0.0.1', resolve));
 
+  // Fake FCM HTTP v1 + OAuth token endpoint: records every outgoing push so the
+  // tests can assert data-only payloads, priority, TTL and token cleanup.
+  const fcmServer = createServer((request, response) => {
+    const chunks: Buffer[] = [];
+    request.on('data', (chunk: Buffer) => chunks.push(chunk));
+    request.on('end', () => {
+      if (request.url === '/token') {
+        fcmOauthRequests += 1;
+        response.writeHead(200, { 'Content-Type': 'application/json' });
+        response.end(JSON.stringify({ access_token: 'fake-fcm-access-token', expires_in: 3600, token_type: 'Bearer' }));
+        return;
+      }
+      if (request.url && request.url.startsWith('/v1/projects/') && request.url.endsWith('/messages:send')) {
+        const payload = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+        fcmRequests.push(payload);
+        if (String(payload?.message?.token ?? '').startsWith('dead-')) {
+          response.writeHead(404, { 'Content-Type': 'application/json' });
+          response.end(JSON.stringify({ error: { code: 404, message: 'Requested entity was not found.', status: 'NOT_FOUND', details: [{ errorCode: 'UNREGISTERED' }] } }));
+          return;
+        }
+        response.writeHead(200, { 'Content-Type': 'application/json' });
+        response.end(JSON.stringify({ name: `projects/wyre-test/messages/${fcmRequests.length}` }));
+        return;
+      }
+      response.writeHead(404);
+      response.end();
+    });
+  });
+  await new Promise<void>((resolve) => fcmServer.listen(fcmPort, '127.0.0.1', resolve));
+  const fcmPrivateKey = generateKeyPairSync('rsa', {
+    modulusLength: 2048,
+    privateKeyEncoding: { type: 'pkcs8', format: 'pem' },
+    publicKeyEncoding: { type: 'spki', format: 'pem' },
+  }).privateKey;
+
   const mongo = await MongoMemoryServer.create({ binary: { downloadDir: mongoBinaryDir } });
   const mongoClient = new MongoClient(mongo.getUri());
   await mongoClient.connect();
@@ -224,6 +262,8 @@ async function run() {
         NODE_ENV: 'development',
         PORT: String(port),
         SITE_URL: baseUrl,
+        WEBAUTHN_RP_ID: '',
+        WEBAUTHN_ORIGIN: '',
         HTTPS_DEV_CERT_DIR: tlsDir,
         MONGODB_URI: mongo.getUri(),
         MONGODB_DB_NAME: dbName,
@@ -240,6 +280,11 @@ async function run() {
         VAPID_PUBLIC_KEY: 'BEl62iUYgUivxIkv69yViEuiBIa-Ib9-SkvMeAtA3LFgDzkrxZJjSgSnfckjBJuBkr3qBUYIHBQFLXYp5Nksh8U',
         VAPID_PRIVATE_KEY: 'UUxI4O8-FbRouAevSmBQ6o18hgE4nSG3qwvJTfKc-ls',
         VAPID_SUBJECT: 'mailto:integration@example.com',
+        FIREBASE_PROJECT_ID: 'wyre-test',
+        FIREBASE_CLIENT_EMAIL: 'fcm-test@wyre-test.iam.gserviceaccount.com',
+        FIREBASE_PRIVATE_KEY: fcmPrivateKey.replace(/\n/g, '\\n'),
+        FCM_OAUTH_URL: `http://127.0.0.1:${fcmPort}/token`,
+        FCM_API_BASE_URL: `http://127.0.0.1:${fcmPort}`,
         NODE_TLS_REJECT_UNAUTHORIZED: '0',
       },
       stdio: ['ignore', 'pipe', 'pipe'],
@@ -2030,6 +2075,89 @@ async function run() {
     assert.equal((await rpc<{ deviceCount: number }>(bobCookie, 'query', 'wyre.pushStatus')).deviceCount, 0);
     await rpc(bobCookie, 'mutation', 'wyre.markChatRead', { chatId });
 
+    // ===== FCM: data-only high-priority pushes, TTL, all devices, dead-token cleanup =====
+    const bobFcm1 = 'bob-fcm-token-device-one-123456';
+    const bobFcm2 = 'bob-fcm-token-device-two-123456';
+    const bobFcmDead = 'dead-bob-fcm-token-1234567890';
+    await rpc(bobCookie, 'mutation', 'wyre.registerFcmToken', { token: bobFcm1, platform: 'android' });
+    await rpc(bobCookie, 'mutation', 'wyre.registerFcmToken', { token: bobFcm2, platform: 'android' });
+    await rpc(bobCookie, 'mutation', 'wyre.registerFcmToken', { token: bobFcmDead, platform: 'android' });
+    assert.equal(await mongoClient.db(dbName).collection('wyreFcmTokens').countDocuments({ token: { $in: [bobFcm1, bobFcm2, bobFcmDead] } }), 3);
+    const fcmFor = (predicate: (message: (typeof fcmRequests)[number]['message']) => boolean) => fcmRequests.map((request) => request.message).filter(predicate);
+    const waitFcm = async (predicate: () => boolean, label: string) => {
+      for (let attempt = 0; attempt < 80; attempt += 1) {
+        if (predicate()) return;
+        await delay(250);
+      }
+      assert.ok(predicate(), label);
+    };
+
+    // Message push: data-only, high priority, every device of the account, dead token pruned.
+    fcmRequests.length = 0;
+    await rpc(aliceCookie, 'mutation', 'wyre.sendMessage', { chatId, text: 'FCM сообщение', kind: 'text' });
+    await waitFcm(() => fcmFor((m) => m.data?.type === 'message' && m.token === bobFcm1).length > 0, 'message FCM push not sent to device one');
+    await waitFcm(() => fcmFor((m) => m.data?.type === 'message' && m.token === bobFcm2).length > 0, 'message FCM push not sent to device two');
+    for (let attempt = 0; attempt < 40; attempt += 1) {
+      if (!(await mongoClient.db(dbName).collection('wyreFcmTokens').findOne({ token: bobFcmDead }))) break;
+      await delay(250);
+    }
+    assert.equal(await mongoClient.db(dbName).collection('wyreFcmTokens').findOne({ token: bobFcmDead }), null, 'dead FCM token was not removed');
+    const messagePush = fcmFor((m) => m.data?.type === 'message' && m.token === bobFcm1)[0];
+    assert.equal(messagePush.notification, undefined, 'FCM message must be data-only');
+    assert.equal(messagePush.android?.priority, 'high');
+    assert.equal(messagePush.android?.ttl, '3600s');
+    assert.equal(messagePush.data.chatId, chatId);
+    assert.ok(messagePush.data.eventId);
+    assert.ok(fcmOauthRequests > 0, 'FCM OAuth token was not requested');
+
+    // Call push: data-only, high priority, TTL 30s, every device.
+    fcmRequests.length = 0;
+    const fcmCall = await rpc<{ callId: string }>(aliceCookie, 'mutation', 'wyre.startCall', { chatId, kind: 'video' });
+    await waitFcm(() => fcmFor((m) => m.data?.type === 'call' && m.data?.callId === fcmCall.callId && m.token === bobFcm1).length > 0, 'call FCM push not sent to device one');
+    await waitFcm(() => fcmFor((m) => m.data?.type === 'call' && m.data?.callId === fcmCall.callId && m.token === bobFcm2).length > 0, 'call FCM push not sent to device two');
+    const callPush = fcmFor((m) => m.data?.type === 'call' && m.token === bobFcm1)[0];
+    assert.equal(callPush.notification, undefined, 'FCM call push must be data-only');
+    assert.equal(callPush.android?.priority, 'high');
+    assert.equal(callPush.android?.ttl, '30s');
+    assert.equal(callPush.data.kind, 'video');
+    assert.equal(callPush.data.chatId, chatId);
+
+    // Answering on one device cancels the ring on every device of that account.
+    fcmRequests.length = 0;
+    await rpc(bobCookie, 'mutation', 'wyre.acceptCall', { callId: fcmCall.callId });
+    await waitFcm(() => fcmFor((m) => m.data?.type === 'call_cancel' && m.data?.callId === fcmCall.callId && m.data?.reason === 'answered' && m.token === bobFcm1).length > 0, 'answered cancel push not sent to device one');
+    await waitFcm(() => fcmFor((m) => m.data?.type === 'call_cancel' && m.data?.callId === fcmCall.callId && m.data?.reason === 'answered' && m.token === bobFcm2).length > 0, 'answered cancel push not sent to device two');
+    const answeredCancel = fcmFor((m) => m.data?.type === 'call_cancel' && m.data?.reason === 'answered' && m.token === bobFcm1)[0];
+    assert.equal(answeredCancel.notification, undefined);
+    assert.equal(answeredCancel.android?.priority, 'high');
+    assert.equal(answeredCancel.android?.ttl, '30s');
+
+    // Hanging up ends the call and cancels the ring on all members.
+    fcmRequests.length = 0;
+    await rpc(bobCookie, 'mutation', 'wyre.leaveCall', { callId: fcmCall.callId });
+    await waitFcm(() => fcmFor((m) => m.data?.type === 'call_cancel' && m.data?.callId === fcmCall.callId && m.data?.reason === 'hangup' && m.token === bobFcm1).length > 0, 'hangup cancel push not sent');
+    await waitFcm(() => fcmFor((m) => m.data?.type === 'call_cancel' && m.data?.callId === fcmCall.callId && m.data?.reason === 'hangup' && m.token === bobFcm2).length > 0, 'hangup cancel push not sent to device two');
+
+    // Declining cancels the ring with reason=declined.
+    fcmRequests.length = 0;
+    const fcmDecline = await rpc<{ callId: string }>(aliceCookie, 'mutation', 'wyre.startCall', { chatId, kind: 'audio' });
+    await waitFcm(() => fcmFor((m) => m.data?.type === 'call' && m.data?.callId === fcmDecline.callId && m.token === bobFcm1).length > 0, 'decline-test call push not sent');
+    fcmRequests.length = 0;
+    await rpc(bobCookie, 'mutation', 'wyre.declineCall', { callId: fcmDecline.callId });
+    await waitFcm(() => fcmFor((m) => m.data?.type === 'call_cancel' && m.data?.callId === fcmDecline.callId && m.data?.reason === 'declined' && m.token === bobFcm1).length > 0, 'declined cancel push not sent');
+
+    // Ring timeout: the scheduler ends the call as missed and sends reason=missed.
+    fcmRequests.length = 0;
+    const fcmMissed = await rpc<{ callId: string }>(aliceCookie, 'mutation', 'wyre.startCall', { chatId, kind: 'audio' });
+    await waitFcm(() => fcmFor((m) => m.data?.type === 'call' && m.data?.callId === fcmMissed.callId && m.token === bobFcm1).length > 0, 'missed-test call push not sent');
+    await mongoClient.db(dbName).collection('wyreCalls').updateOne({ _id: new ObjectId(fcmMissed.callId) }, { $set: { createdAt: new Date(Date.now() - 5 * 60_000) } });
+    await waitFcm(() => fcmFor((m) => m.data?.type === 'call_cancel' && m.data?.callId === fcmMissed.callId && m.data?.reason === 'missed' && m.token === bobFcm1).length > 0, 'missed cancel push not sent');
+    const missedCancel = fcmFor((m) => m.data?.type === 'call_cancel' && m.data?.callId === fcmMissed.callId && m.data?.reason === 'missed' && m.token === bobFcm1)[0];
+    assert.equal(missedCancel.android?.ttl, '30s');
+    assert.equal(missedCancel.android?.priority, 'high');
+    await rpc(bobCookie, 'mutation', 'wyre.unregisterFcmToken', { token: bobFcm1 });
+    await rpc(bobCookie, 'mutation', 'wyre.unregisterFcmToken', { token: bobFcm2 });
+
     // Changing the login password revokes other sessions together with their
     // push subscriptions, while the current session keeps its own subscription.
     const pushyEmail = 'pushy@example.com';
@@ -2059,6 +2187,11 @@ async function run() {
     assert.equal((await rpcError('', 'mutation', 'wyre.lockApp')).status, 401);
     const lockEmail = 'lock@example.com';
     const lockCookie = await register(lockEmail, 'Лок', 'lock_wyre');
+    // App lock is opt-in: a fresh session is never locked and no WebAuthn app lock is on.
+    assert.equal((await rpc<{ needsAppUnlock: boolean; needsWebAuthn: boolean; needsPin: boolean }>(lockCookie, 'query', 'wyre.session')).needsAppUnlock, false);
+    const freshSecurity = await rpc<{ appEnabled: boolean; accountEnabled: boolean }>(lockCookie, 'query', 'wyre.webauthnStatus');
+    assert.equal(freshSecurity.appEnabled, false);
+    assert.equal(freshSecurity.accountEnabled, false);
     assert.equal((await rpcError(lockCookie, 'mutation', 'wyre.lockApp')).body.error?.message, 'Сначала задайте PIN-код или дополнительный пароль');
     await rpc(lockCookie, 'mutation', 'wyre.setPin', { pin: '2580' });
     assert.deepEqual(await rpc<{ locked: boolean }>(lockCookie, 'mutation', 'wyre.lockApp'), { locked: true });
@@ -2687,6 +2820,8 @@ async function run() {
         NODE_ENV: 'development',
         PORT: String(port),
         SITE_URL: baseUrl,
+        WEBAUTHN_RP_ID: '',
+        WEBAUTHN_ORIGIN: '',
         HTTPS_DEV_CERT_DIR: tlsDir,
         MONGODB_URI: '',
         MONGODB_DB_NAME: 'wyre_embedded_test',
@@ -2697,6 +2832,9 @@ async function run() {
         EMAIL_TRANSPORT: 'console',
         YANDEX_CLIENT_ID: '',
         YANDEX_CLIENT_SECRET: '',
+        FIREBASE_PROJECT_ID: '',
+        FIREBASE_CLIENT_EMAIL: '',
+        FIREBASE_PRIVATE_KEY: '',
         UPLOAD_DIR: uploadDir,
       },
       stdio: ['ignore', 'pipe', 'pipe'],
@@ -2715,6 +2853,7 @@ async function run() {
     await mongo.stop();
     await new Promise<void>((resolve) => transcriptionServer.close(() => resolve()));
     await new Promise<void>((resolve) => pushServer.close(() => resolve()));
+    await new Promise<void>((resolve) => fcmServer.close(() => resolve()));
     await removeTempDir(uploadDir);
     await removeTempDir(embeddedDataDir);
     await removeTempDir(tlsDir);

@@ -75,9 +75,8 @@
 
   <label class="field">
     <span>Адрес сервера Wyre</span>
-    <input id="serverUrl" type="text" placeholder="https://wyre.example.com" spellcheck="false" />
+    <input id="serverUrl" type="text" value="https://wyre.us.ci" readonly />
   </label>
-  <p id="urlStatus" class="status"></p>
 
   <label class="row">
     <input id="autostart" type="checkbox" />
@@ -87,11 +86,6 @@
   <label class="row">
     <input id="closeToTray" type="checkbox" />
     <span><b>Сворачивать в область уведомлений</b><small>Закрытие окна не завершает приложение — Wyre продолжает работать в фоне.</small></span>
-  </label>
-
-  <label class="row">
-    <input id="allowSelfSigned" type="checkbox" />
-    <span><b>Доверять самоподписанному сертификату</b><small>Только для локального сервера разработки Wyre. Для обычного сервера оставьте выключенным.</small></span>
   </label>
 
   <div class="actions">
@@ -106,27 +100,6 @@
     const $ = (id) => document.getElementById(id);
     let savedConfig = null;
 
-    function validateUrl() {
-      const value = $('serverUrl').value.trim();
-      if (!value) { $('urlStatus').textContent = ''; return null; }
-      const normalized = /^https?:\/\//i.test(value) ? value.replace(/\/+$/, '') : `https://${value.replace(/\/+$/, '')}`;
-      try {
-        const url = new URL(normalized);
-        if (url.protocol !== 'https:' && url.hostname !== 'localhost' && url.hostname !== '127.0.0.1') {
-          $('urlStatus').textContent = 'Адрес должен использовать https://';
-          $('urlStatus').className = 'status err';
-          return null;
-        }
-        $('urlStatus').textContent = `Будет использован адрес: ${url.origin}`;
-        $('urlStatus').className = 'status ok';
-        return url.origin;
-      } catch {
-        $('urlStatus').textContent = 'Некорректный адрес';
-        $('urlStatus').className = 'status err';
-        return null;
-      }
-    }
-
     (async () => {
       if (!desktop) {
         $('urlStatus').textContent = 'Настройки недоступны: оболочка не инициализирована';
@@ -135,20 +108,13 @@
         return;
       }
       savedConfig = await desktop.getConfig();
-      $('serverUrl').value = savedConfig.serverUrl ?? '';
+      $('serverUrl').value = savedConfig.serverUrl || 'https://wyre.us.ci';
       $('autostart').checked = Boolean(savedConfig.autostart);
       $('closeToTray').checked = savedConfig.closeToTray !== false;
-      $('allowSelfSigned').checked = Boolean(savedConfig.allowSelfSigned);
-      validateUrl();
-      $('serverUrl').addEventListener('input', validateUrl);
       $('save').addEventListener('click', async () => {
-        const origin = validateUrl();
-        if ($('serverUrl').value.trim() && !origin) return;
         await desktop.setConfig({
-          serverUrl: origin ?? '',
           autostart: $('autostart').checked,
           closeToTray: $('closeToTray').checked,
-          allowSelfSigned: $('allowSelfSigned').checked,
         });
         $('save').textContent = 'Сохранено ✓';
         setTimeout(() => { $('save').textContent = 'Сохранить'; }, 1600);

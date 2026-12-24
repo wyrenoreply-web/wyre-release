@@ -1,7 +1,7 @@
 {
   "name": "wyre-desktop",
   "productName": "Wyre",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "description": "Wyre — приватный мессенджер для семьи (приложение для Windows)",
   "main": "main.js",
   "author": "Wyre",

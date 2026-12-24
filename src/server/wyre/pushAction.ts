@@ -27,17 +27,25 @@ function hashToken(token: string) {
   return createHash('sha256').update(token).digest('hex');
 }
 
+/** How many devices of one account may keep working notification buttons. */
+const MAX_ACTION_TOKENS_PER_USER = 12;
+
 export async function createPushActionTokenFor(userId: string) {
   const token = randomBytes(32).toString('base64url');
   const now = new Date();
-  // One live token per user: a fresh issue invalidates the previous one.
-  await dbPushActionTokens.deleteMany({ userId });
+  // Every device keeps its own action token: issuing a token on a new phone
+  // must not silently break the buttons on the old one. Only expired tokens
+  // are pruned, plus the oldest ones beyond the per-account cap.
+  await dbPushActionTokens.deleteMany({ userId, expiresAt: { $lte: now } });
   await dbPushActionTokens.insertOne({
     tokenHash: hashToken(token),
     userId,
     createdAt: now,
     expiresAt: new Date(now.getTime() + ACTION_TOKEN_TTL_MS),
   });
+  const live = await dbPushActionTokens.fetch({ userId }, { sort: { createdAt: -1 } });
+  const stale = live.slice(MAX_ACTION_TOKENS_PER_USER);
+  if (stale.length) await dbPushActionTokens.deleteMany({ _id: { $in: stale.map((record) => record._id) } });
   return token;
 }
 
@@ -114,9 +122,12 @@ export function registerPushActionRoutes(app: Express) {
     });
   };
 
+  // Native shell calls this after FCM rotates its registration token. The
+  // action token itself is stripped from `args`, so the new FCM token travels
+  // in its own `fcmToken` field.
   post('/api/push-action/register', async (args, user) => {
-    const { token } = args as { token?: unknown };
-    return pushActionMutations.registerFcmToken({ token, platform: 'android' }, { user });
+    const { fcmToken } = args as { fcmToken?: unknown };
+    return pushActionMutations.registerFcmToken({ token: fcmToken, platform: 'android' }, { user });
   });
 
   post('/api/push-action/read', async (args, user) => {

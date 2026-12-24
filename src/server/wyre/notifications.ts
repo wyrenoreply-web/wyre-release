@@ -14,7 +14,7 @@ import {
   dbPushSubscriptions,
   dbSettings,
 } from './db';
-import { fcmConfigured, sendFcmToUser } from './fcm';
+import { MESSAGE_PUSH_TTL_SECONDS, fcmConfigured, sendFcmToUser } from './fcm';
 import { requireVerifiedProfile } from './profile';
 
 type ChatDoc = NonNullable<Awaited<ReturnType<typeof dbChats.findOne>>>;
@@ -143,17 +143,19 @@ export async function processNotificationJobs() {
         else await dbPushSubscriptions.updateOneSilent({ _id: subscription._id }, { $inc: { failureCount: 1 } });
       }
     }
-    // Android background delivery rides FCM data messages.
+    // Android background delivery rides FCM data messages (high priority,
+    // data-only). No registered devices is not a delivery failure.
     if (fcmConfigured()) {
       try {
-        await sendFcmToUser(claimed.recipientId, {
+        const result = await sendFcmToUser(claimed.recipientId, {
           type: 'message',
           title: claimed.title,
           body: claimed.body,
           chatId: claimed.chatId,
           eventId: claimed.eventId,
-        });
-        delivered = true;
+        }, { priority: 'high', ttlSeconds: MESSAGE_PUSH_TTL_SECONDS });
+        if (result.sent > 0 || result.total === 0) delivered = true;
+        else lastError = `fcm:${result.failed}`;
       } catch (error) {
         lastError = error instanceof Error ? error.message : 'fcm';
       }
@@ -170,7 +172,7 @@ export async function processNotificationJobs() {
  * thanks to the unique event/recipient index.
  */
 export async function reconcileMissedNotifications() {
-  if (!pushConfigured()) return;
+  if (!anyPushConfigured()) return;
   const since = new Date(Date.now() - 10 * 60 * 1000);
   const messages = await dbMessages.fetch({ createdAt: { $gt: since }, notificationQueuedAt: { $in: [null, undefined] } }, { sort: { createdAt: 1 }, limit: 50 });
   for (const message of messages) {

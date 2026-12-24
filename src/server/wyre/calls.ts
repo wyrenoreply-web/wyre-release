@@ -8,7 +8,7 @@ import { dbSessions } from '../core/authDb';
 import type { UserInfo } from '../core/types';
 
 import { WYRE_AI_SERVICE_USER_ID, WYRE_SERVICE_USER_ID, dbCallControlEvents, dbCallInvites, dbCalls, dbCallSignals, dbChats, dbProfiles } from './db';
-import { sendFcmToUser } from './fcm';
+import { CALL_PUSH_TTL_SECONDS, sendCallCancelToUser, sendFcmToUser } from './fcm';
 import { avatarUrlOf, initialsFrom, paletteFor, requireNotBlocked, requirePrivacyAction, requireVerifiedProfile } from './profile';
 
 /** P2P mesh gets expensive fast — 4 participants is the hard product limit. */
@@ -97,12 +97,29 @@ export async function endRemoteControlSession(callId: ObjectId, userIds?: string
 }
 
 export async function endCall(callId: ObjectId, reason: 'hangup' | 'declined' | 'missed' | 'stale' | 'failed') {
-  await dbCalls.updateOne(
+  const result = await dbCalls.updateOne(
     { _id: callId, status: { $ne: 'ended' } },
     { $set: { status: 'ended', endedAt: new Date(), endReason: reason } }
   );
   await endRemoteControlSession(callId);
   await dbCallControlEvents.deleteMany({ callId: callId.toString() });
+  // Stop ringing on every Android device of every member. Only the transition
+  // to "ended" sends the cancel push, so repeated hang-ups never duplicate it.
+  if (result.matchedCount) void notifyCallEnded(callId, reason).catch(() => undefined);
+}
+
+/** Tells every member's Android installs to drop the incoming-call notification. */
+async function notifyCallEnded(callId: ObjectId, reason: string) {
+  const call = await dbCalls.findOne({ _id: callId });
+  if (!call) return;
+  for (const userId of call.memberIds ?? []) {
+    await sendCallCancelToUser(userId, callId.toString(), reason).catch(() => undefined);
+  }
+}
+
+/** Cancels the ring on the caller's own devices (answered/declined/left elsewhere). */
+function cancelOwnRinging(userId: string, callId: string, reason: string) {
+  void sendCallCancelToUser(userId, callId, reason).catch(() => undefined);
 }
 
 /**
@@ -610,6 +627,16 @@ export const callMutations = {
       },
     );
     if (!result.modifiedCount) throw new ValidationError('В звонке уже максимум участников');
+    const inviteChat = ObjectId.isValid(call.chatId) ? await dbChats.findOne({ _id: new ObjectId(call.chatId) }) : null;
+    const inviterProfile = await dbProfiles.findOne({ userId: new ObjectId(call.initiatorId) });
+    void sendFcmToUser(viewerId, {
+      type: 'call',
+      callId: call._id.toString(),
+      chatId: call.chatId,
+      kind: call.kind,
+      title: inviteChat?.kind === 'group' ? inviteChat.title ?? 'Групповой звонок' : inviterProfile?.name ?? 'Входящий звонок',
+      body: call.kind === 'video' ? 'Входящий видеозвонок' : 'Входящий звонок',
+    }, { priority: 'high', ttlSeconds: CALL_PUSH_TTL_SECONDS }).catch(() => undefined);
     return { callId: call._id.toString() };
   },
 
@@ -699,7 +726,7 @@ export const callMutations = {
         kind,
         title: chat.kind === 'group' ? chat.title ?? 'Групповой звонок' : initiatorProfile?.name ?? 'Входящий звонок',
         body: kind === 'video' ? 'Входящий видеозвонок' : 'Входящий звонок',
-      }).catch(() => undefined);
+      }, { priority: 'high', ttlSeconds: CALL_PUSH_TTL_SECONDS }).catch(() => undefined);
     }
 
     return { callId: insertedId.toString() };
@@ -714,7 +741,10 @@ export const callMutations = {
     const mine = participantOf(call, viewerId);
     // Accepting is idempotent: a repeated click or a second device that
     // already got the call joined must succeed instead of erroring out.
-    if (mine?.state === 'joined') return { ok: true };
+    if (mine?.state === 'joined') {
+      cancelOwnRinging(viewerId, callId, 'answered');
+      return { ok: true };
+    }
     if (mine?.state !== 'invited') throw new ValidationError('Звонок уже завершён или вы уже вышли из него');
 
     const joined = joinedIds(call);
@@ -732,13 +762,19 @@ export const callMutations = {
       if (fresh) {
         if (fresh.status === 'ended') throw new ValidationError('Звонок уже завершён');
         const freshMine = participantOf(fresh, viewerId);
-        if (freshMine?.state === 'joined') return { ok: true };
+        if (freshMine?.state === 'joined') {
+          cancelOwnRinging(viewerId, callId, 'answered');
+          return { ok: true };
+        }
         if (freshMine?.state === 'left' || freshMine?.state === 'declined') {
           throw new ValidationError('Звонок уже завершён или вы уже вышли из него');
         }
       }
       throw error;
     }
+    // Answering on this device (or another device of the same account) must
+    // drop the ringing notification everywhere for this account.
+    cancelOwnRinging(viewerId, callId, 'answered');
     return { ok: true };
   },
 
@@ -789,6 +825,7 @@ export const callMutations = {
     );
     await dbCalls.updateOne({ _id: call._id }, { $set: { participants } });
     await endRemoteControlSession(call._id, [viewerId]);
+    cancelOwnRinging(viewerId, callId, 'declined');
 
     const stillIn = participants.filter((p) => p.state === 'joined' || p.state === 'invited');
     if (stillIn.length < 2) {
@@ -811,6 +848,7 @@ export const callMutations = {
     await dbCalls.updateOne({ _id: call._id }, { $set: { participants } });
     // A remote-control session cannot outlive either of its two participants.
     await endRemoteControlSession(call._id, [viewerId]);
+    cancelOwnRinging(viewerId, callId, 'hangup');
 
     const remaining = participants.filter((p) => p.state === 'joined' || p.state === 'invited');
     if (remaining.length < 2) {

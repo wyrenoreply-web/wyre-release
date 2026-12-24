@@ -72,6 +72,9 @@ const schema = z.object({
   FIREBASE_PROJECT_ID: z.string().default(''),
   FIREBASE_CLIENT_EMAIL: z.string().default(''),
   FIREBASE_PRIVATE_KEY: z.string().default(''),
+  // Overridable only for offline tests with a fake FCM/OAuth server.
+  FCM_OAUTH_URL: z.string().url().default('https://oauth2.googleapis.com/token'),
+  FCM_API_BASE_URL: z.string().url().default('https://fcm.googleapis.com'),
   PDF_FONT_FILE: z.string().default(''),
 });
 

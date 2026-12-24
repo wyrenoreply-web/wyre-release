@@ -20,7 +20,6 @@ try {
 }
 
 const startedHidden = process.argv.includes('--hidden');
-const devMode = process.argv.includes('--dev');
 const UPDATE_CHECK_INTERVAL_MS = 4 * 60 * 60 * 1000;
 // Yandex ID sign-in/linking is a top-level redirect chain: the window goes to
 // oauth.yandex.ru and comes back to the server callback. Those pages never get
@@ -28,15 +27,13 @@ const UPDATE_CHECK_INTERVAL_MS = 4 * 60 * 60 * 1000;
 const OAUTH_HOSTS = new Set(['oauth.yandex.ru', 'yandex.ru', 'passport.yandex.ru']);
 const ALLOWED_PERMISSIONS = ['media', 'notifications', 'fullscreen', 'pointerLock', 'mediaKeySystem', 'clipboard-sanitized-write'];
 const TRUSTED_EXTERNAL_PROTOCOLS = new Set(['http:', 'https:', 'mailto:', 'tel:']);
-// Chromium net error for a certificate signed by an unknown authority (self-signed).
-const SELF_SIGNED_ERROR_CODE = -202;
-const SELF_SIGNED_VERIFY_RESULT = 'net::ERR_CERT_AUTHORITY_INVALID';
+// The single Wyre server origin used for both the app and auto-updates.
+const SERVER_URL = 'https://wyre.us.ci';
 
 const DEFAULT_CONFIG = {
-  serverUrl: '',
+  serverUrl: SERVER_URL,
   autostart: false,
   closeToTray: true,
-  allowSelfSigned: false,
 };
 
 let config = { ...DEFAULT_CONFIG };
@@ -53,22 +50,16 @@ function configPath() {
 
 function loadConfig() {
   try {
-    config = { ...DEFAULT_CONFIG, ...JSON.parse(fs.readFileSync(configPath(), 'utf8')) };
+    const saved = JSON.parse(fs.readFileSync(configPath(), 'utf8'));
+    config = { ...DEFAULT_CONFIG, ...saved, serverUrl: SERVER_URL };
   } catch {
-    config = { ...DEFAULT_CONFIG };
+    config = { ...DEFAULT_CONFIG, serverUrl: SERVER_URL };
   }
 }
 
 function saveConfig() {
   fs.mkdirSync(path.dirname(configPath()), { recursive: true });
   fs.writeFileSync(configPath(), JSON.stringify(config, null, 2));
-}
-
-function normalizedServerUrl(value) {
-  const trimmed = String(value ?? '').trim().replace(/\/+$/, '');
-  if (!trimmed) return '';
-  if (!/^https?:\/\//i.test(trimmed)) return `https://${trimmed}`;
-  return trimmed;
 }
 
 function serverOrigin() {
@@ -309,17 +300,11 @@ function registerIpc() {
   });
   ipcMain.handle('config:set', (event, patch) => {
     if (!isTrustedSender(event)) throw new Error('Доступ запрещён');
-    const previousUrl = config.serverUrl;
-    if (patch.serverUrl !== undefined) config.serverUrl = normalizedServerUrl(patch.serverUrl);
     if (patch.autostart !== undefined) config.autostart = Boolean(patch.autostart);
     if (patch.closeToTray !== undefined) config.closeToTray = Boolean(patch.closeToTray);
-    if (patch.allowSelfSigned !== undefined) config.allowSelfSigned = Boolean(patch.allowSelfSigned);
+    config.serverUrl = SERVER_URL;
     saveConfig();
     applyAutostart();
-    applyCertificatePolicy();
-    if (mainWindow && !mainWindow.isDestroyed() && config.serverUrl && config.serverUrl !== previousUrl) {
-      loadApp();
-    }
     return { ...config };
   });
   ipcMain.on('app:open-settings', (event) => {
@@ -377,37 +362,6 @@ function registerIpc() {
     });
     return controlQueue.chain;
   });
-}
-
-function applyCertificatePolicy() {
-  // electron-updater downloads through its own session partition, so the same
-  // host-scoped policy is applied to it as well.
-  const sessions = [session.defaultSession, session.fromPartition('electron-updater', { cache: false })];
-  for (const ses of sessions) {
-    try {
-      if (!config.allowSelfSigned) {
-        ses.setCertificateVerifyProc(null);
-        continue;
-      }
-      // Trust only the configured server host and only its self-signed error
-      // (certificate from an unknown authority). Every other host or error keeps
-      // Chromium's normal verdict.
-      // TODO(10Б): remove this bypass once the server has a real domain and certificate.
-      ses.setCertificateVerifyProc((request, callback) => {
-        let serverHost = '';
-        try {
-          serverHost = config.serverUrl ? new URL(config.serverUrl).hostname : '';
-        } catch {
-          serverHost = '';
-        }
-        if (!serverHost || request.hostname !== serverHost) return callback(-3);
-        const selfSigned = request.verificationResult === SELF_SIGNED_VERIFY_RESULT || request.errorCode === SELF_SIGNED_ERROR_CODE;
-        return callback(selfSigned ? 0 : -3);
-      });
-    } catch (error) {
-      logger.warn(`Не удалось обновить политику сертификатов: ${error.message}`);
-    }
-  }
 }
 
 function applyPermissions() {
@@ -488,11 +442,9 @@ if (!gotLock) {
     Menu.setApplicationMenu(null);
     logger.init(app.getPath('userData'));
     logger.info(`Wyre Desktop запущен (Electron ${process.versions.electron}, скрытый старт: ${startedHidden ? 'да' : 'нет'}).`);
-    if (devMode) logger.warn('Режим разработки: проверка сертификатов ослаблена только для хоста сервера.');
     loadConfig();
     applyAutostart();
     applyPermissions();
-    applyCertificatePolicy();
     registerIpc();
     createMainWindow();
     createTray();
