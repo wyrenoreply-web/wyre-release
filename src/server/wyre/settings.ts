@@ -48,7 +48,7 @@ export const defaultSettings = (userId: string): SettingsDocument => ({
   decoyEnabled: false, decoyUserId: null, decoySalt: null, decoyHash: null,
 });
 
-const settingsKey = () => createHash('sha256').update(process.env.SESSION_SECRET ?? 'wyre-development-secret').digest();
+const settingsKey = () => createHash('sha256').update(env.SESSION_SECRET).digest();
 const TOTP_ATTEMPTS = 5;
 const PIN_ATTEMPTS = 5;
 const scrypt = promisify(scryptCallback);

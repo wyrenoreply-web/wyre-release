@@ -12,7 +12,7 @@ import z from 'zod';
 import { dbSessions } from '../core/authDb';
 import { ObjectId } from '../core/database';
 import { env } from '../core/env';
-import { ValidationError } from '../core/errors';
+import { AppError, ValidationError } from '../core/errors';
 import type { UserInfo } from '../core/types';
 import {
   dbSettings,
@@ -286,23 +286,18 @@ export const securityMutations = {
     return { done: true };
   },
   /**
-   * Android-shell unlock: the WebView cannot run WebAuthn, so the native shell
-   * performs the device-lock confirmation (fingerprint / face / PIN through the
-   * system keyguard) and then calls this. It only flips the pending
-   * verification flags on the caller's own session — the same trust level as
-   * an unlocked device, nothing more.
+   * Native unlock is fail-closed: the current Android shell only reports a
+   * local keyguard result and cannot provide a server-verifiable proof
+   * (signed challenge / Play Integrity / Keystore attestation). A bare client
+   * call must never clear the app lock or WebAuthn verification flags.
    */
-  verifyNativeAppUnlock: async (_args: unknown, { user, sessionTokenHash }: { user: UserInfo | null; sessionTokenHash?: string }) => {
-    const authUser = requireUser(user);
-    if (!sessionTokenHash) throw new ValidationError('Сессия не найдена');
-    const settings = await dbSettings.findOne({ userId: authUser.id });
-    await dbSessions.updateOne({ tokenHash: sessionTokenHash, userId: new ObjectId(authUser.id) }, { $set: {
-      webauthnAccountVerified: Boolean(settings?.webauthnAccountEnabled),
-      webauthnAppVerified: Boolean(settings?.webauthnAppEnabled),
-      appLockEnabled: Boolean(settings?.webauthnAppEnabled),
-      appLocked: false,
-    } });
-    return { done: true };
+  verifyNativeAppUnlock: async (_args: unknown, { user }: { user: UserInfo | null; sessionTokenHash?: string }) => {
+    requireUser(user);
+    throw new AppError(
+      'Подтверждение личности на этом устройстве недоступно. Обновите приложение Wyre или войдите заново.',
+      403,
+      'NATIVE_PROOF_REQUIRED',
+    );
   },
   removeWebAuthnCredential: async (args: unknown, { user }: { user: UserInfo | null }) => {
     const profile = await requireVerifiedProfile(user);

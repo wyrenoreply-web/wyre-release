@@ -367,9 +367,24 @@ async function consumeOtp(filter: Record<string, unknown>, verifier?: (otp: Awai
   );
   const otp = records[0];
   if (!otp) throw new ValidationError('Неверный или просроченный код', 'INVALID_OTP');
-  if (otp.attempts >= OTP_ATTEMPTS) throw new ValidationError('Слишком много попыток. Запросите новый код.', 'OTP_LOCKED');
-  if (verifier && !verifier(otp)) {
-    await dbOtps.updateOne({ _id: otp._id }, { $inc: { attempts: 1 } });
+  // Reserve one attempt atomically before verifying, so parallel requests
+  // cannot all pass the attempts < OTP_ATTEMPTS check at the same time.
+  const reserved = await dbOtps.native().findOneAndUpdate(
+    {
+      _id: otp._id,
+      consumedAt: null,
+      expiresAt: { $gt: new Date() },
+      attempts: { $lt: OTP_ATTEMPTS },
+    },
+    { $inc: { attempts: 1 } },
+    { returnDocument: 'after' },
+  );
+  if (!reserved) {
+    const current = await dbOtps.findOne({ _id: otp._id });
+    if (current?.consumedAt) throw new ValidationError('Код уже использован', 'INVALID_OTP');
+    throw new ValidationError('Слишком много попыток. Запросите новый код.', 'OTP_LOCKED');
+  }
+  if (verifier && !verifier(reserved)) {
     throw new ValidationError('Неверный или просроченный код', 'INVALID_OTP');
   }
   const consumed = await dbOtps.updateOne(
@@ -377,7 +392,7 @@ async function consumeOtp(filter: Record<string, unknown>, verifier?: (otp: Awai
     { $set: { consumedAt: new Date() } },
   );
   if (!consumed.modifiedCount) throw new ValidationError('Код уже использован', 'INVALID_OTP');
-  return otp;
+  return reserved;
 }
 
 export async function loginWithCode(rawEmail: unknown, rawCode: unknown, res: Response, metadata: { userAgent?: string; ip?: string; device?: DeviceContext | null } = {}) {

@@ -26,7 +26,7 @@ const schema = z.object({
   MONGODB_EMBEDDED: z.enum(['true', 'false']).default('true').transform((value) => value === 'true'),
   MONGODB_DATA_DIR: z.string().default('./data/mongodb'),
   MONGODB_BINARY_DIR: z.string().default('./data/mongodb-binaries'),
-  SESSION_SECRET: z.string().min(32).default('wyre-development-secret-change-me-1234567890'),
+  SESSION_SECRET: z.string().trim().min(32, 'SESSION_SECRET должен быть не короче 32 символов'),
   SESSION_DAYS: z.coerce.number().int().min(1).max(365).default(30),
   WEBAUTHN_RP_ID: z.string().trim().default(''),
   WEBAUTHN_ORIGIN: z.string().trim().default(''),
@@ -79,6 +79,17 @@ const schema = z.object({
 });
 
 export const env = schema.parse(process.env);
+
+// A placeholder copied from .env.example (or an old development default) is
+// public, so it must never be accepted as the signing/encryption secret.
+const FORBIDDEN_SESSION_SECRETS = new Set([
+  'replace-with-at-least-32-random-characters',
+  'wyre-development-secret-change-me-1234567890',
+  'wyre-development-secret',
+]);
+if (FORBIDDEN_SESSION_SECRETS.has(env.SESSION_SECRET)) {
+  throw new Error('SESSION_SECRET содержит публичный placeholder из .env.example. Сгенерируйте случайный секрет.');
+}
 
 if (Boolean(env.HTTPS_KEY_FILE) !== Boolean(env.HTTPS_CERT_FILE)) {
   throw new Error('HTTPS_KEY_FILE и HTTPS_CERT_FILE должны быть заданы вместе');

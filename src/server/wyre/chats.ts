@@ -1,4 +1,8 @@
 import z from 'zod';
+import http from 'node:http';
+import https from 'node:https';
+import { lookup as dnsLookup } from 'node:dns/promises';
+import { BlockList, isIP } from 'node:net';
 import { ObjectId } from '../core/database';
 import { env } from '../core/env';
 import { AppError, ValidationError } from '../core/errors';
@@ -474,12 +478,111 @@ function metaContent(html: string, key: string) {
   return '';
 }
 
-function isPrivatePreviewHost(hostname: string) {
-  const host = hostname.toLowerCase().replace(/^\[|\]$/g, '');
-  if (host === 'localhost' || host === '::1' || host.endsWith('.localhost') || host.endsWith('.local')) return true;
-  if (/^127\./.test(host) || /^10\./.test(host) || /^192\.168\./.test(host)) return true;
-  const octets = host.split('.').map(Number);
-  return octets.length === 4 && octets.every((part) => Number.isInteger(part) && part >= 0 && part <= 255) && octets[0] === 172 && octets[1] >= 16 && octets[1] <= 31;
+const blockedIpv4 = new BlockList();
+for (const [network, prefix] of [
+  ['0.0.0.0', 8], ['10.0.0.0', 8], ['100.64.0.0', 10], ['127.0.0.0', 8],
+  ['169.254.0.0', 16], ['172.16.0.0', 12], ['192.0.0.0', 24], ['192.0.2.0', 24],
+  ['192.88.99.0', 24], ['192.168.0.0', 16], ['198.18.0.0', 15], ['198.51.100.0', 24],
+  ['203.0.113.0', 24], ['224.0.0.0', 4], ['240.0.0.0', 4], ['255.255.255.255', 32],
+] as [string, number][]) blockedIpv4.addSubnet(network, prefix, 'ipv4');
+
+const blockedIpv6 = new BlockList();
+for (const [network, prefix] of [
+  ['::', 96], ['::1', 128], ['::ffff:0:0', 96], ['64:ff9b::', 96], ['100::', 64],
+  ['2001:db8::', 32], ['fc00::', 7], ['fe80::', 10], ['ff00::', 8],
+] as [string, number][]) blockedIpv6.addSubnet(network, prefix, 'ipv6');
+
+function isBlockedPreviewAddress(address: string) {
+  const clean = address.toLowerCase().split('%')[0];
+  const family = isIP(clean);
+  if (family === 4) return blockedIpv4.check(clean, 'ipv4');
+  if (family === 6) return blockedIpv6.check(clean, 'ipv6');
+  return true;
+}
+
+async function resolvePreviewTarget(url: URL): Promise<{ address: string; family: 4 | 6 } | null> {
+  if (url.protocol !== 'http:' && url.protocol !== 'https:') return null;
+  if (url.username || url.password) return null;
+  const port = url.port ? Number(url.port) : (url.protocol === 'https:' ? 443 : 80);
+  if (port !== 80 && port !== 443) return null;
+  const rawHost = url.hostname.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.+$/, '');
+  if (!rawHost) return null;
+  if (rawHost === 'localhost' || rawHost.endsWith('.localhost') || rawHost.endsWith('.local') || rawHost.endsWith('.internal') || rawHost.endsWith('.home.arpa') || rawHost.endsWith('.lan')) return null;
+
+  const literalFamily = isIP(rawHost);
+  let addresses: { address: string; family: number }[];
+  if (literalFamily) {
+    addresses = [{ address: rawHost, family: literalFamily }];
+  } else {
+    try {
+      addresses = await Promise.race([
+        dnsLookup(rawHost, { all: true, verbatim: true }),
+        new Promise<never>((_, reject) => setTimeout(() => reject(new Error('DNS timeout')), 1500)),
+      ]);
+    } catch {
+      return null;
+    }
+  }
+  if (!addresses.length) return null;
+  if (addresses.some((entry) => isBlockedPreviewAddress(entry.address))) return null;
+  const chosen = addresses.find((entry) => entry.family === 4) ?? addresses[0];
+  return { address: chosen.address, family: chosen.family === 6 ? 6 : 4 };
+}
+
+function fetchPreviewHtml(url: URL, target: { address: string; family: 4 | 6 }): Promise<string | null> {
+  return new Promise((resolve) => {
+    let settled = false;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const finish = (value: string | null) => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      resolve(value);
+    };
+    const client = url.protocol === 'https:' ? https : http;
+    const hostname = url.hostname.replace(/^\[|\]$/g, '');
+    const pinnedLookup = (...args: unknown[]) => {
+      const callback = args[args.length - 1] as (...cbArgs: unknown[]) => void;
+      const options = args.length > 2 ? args[1] as { all?: boolean } | undefined : undefined;
+      if (options?.all) callback(null, [{ address: target.address, family: target.family }]);
+      else callback(null, target.address, target.family);
+    };
+    const req = client.request({
+      protocol: url.protocol,
+      hostname,
+      port: url.port || undefined,
+      path: `${url.pathname}${url.search}`,
+      method: 'GET',
+      headers: {
+        host: url.host,
+        'user-agent': 'WyreLinkPreview/1.0',
+        accept: 'text/html,application/xhtml+xml;q=0.9,*/*;q=0.1',
+      },
+      ...(url.protocol === 'https:' ? { servername: hostname } : {}),
+      lookup: pinnedLookup as never,
+    }, (res) => {
+      const status = res.statusCode ?? 0;
+      // Redirects are never followed for previews.
+      if (status < 200 || status >= 300) { res.resume(); finish(null); return; }
+      const contentTypeHeader = String(res.headers['content-type'] ?? '').toLowerCase();
+      if (!contentTypeHeader.includes('text/html')) { res.resume(); finish(null); return; }
+      const contentLength = Number(res.headers['content-length'] ?? 0);
+      if (Number.isFinite(contentLength) && contentLength > 512_000) { res.destroy(); finish(null); return; }
+      const chunks: Buffer[] = [];
+      let total = 0;
+      res.on('data', (chunk: Buffer) => {
+        total += chunk.length;
+        if (total > 512_000) { res.destroy(); req.destroy(); finish(null); return; }
+        chunks.push(chunk);
+      });
+      res.on('end', () => finish(Buffer.concat(chunks).toString('utf8').slice(0, 512_000)));
+      res.on('error', () => finish(null));
+    });
+    timer = setTimeout(() => { req.destroy(); finish(null); }, 2500);
+    req.on('error', () => finish(null));
+    req.on('timeout', () => { req.destroy(); finish(null); });
+    req.end();
+  });
 }
 
 async function linkPreviewFor(text: string) {
@@ -496,15 +599,10 @@ async function linkPreviewFor(text: string) {
   let title = domain;
   let description = url.pathname === '/' ? '' : url.pathname;
   try {
-    if (!isPrivatePreviewHost(url.hostname)) {
-      const controller = new AbortController();
-      const timeout = setTimeout(() => controller.abort(), 2500);
-      const response = await fetch(url, { signal: controller.signal, redirect: 'error', headers: { 'user-agent': 'WyreLinkPreview/1.0' } });
-      clearTimeout(timeout);
-      const contentType = response.headers.get('content-type') ?? '';
-      const contentLength = Number(response.headers.get('content-length') ?? 0);
-      if (response.ok && contentType.includes('text/html') && (!contentLength || contentLength <= 512_000)) {
-        const html = (await response.text()).slice(0, 512_000);
+    const target = await resolvePreviewTarget(url);
+    if (target) {
+      const html = await fetchPreviewHtml(url, target);
+      if (html) {
         title = metaContent(html, 'og:title') || htmlText(html.match(/<title[^>]*>([\s\S]*?)<\/title>/i)?.[1] ?? '') || title;
         description = metaContent(html, 'og:description') || metaContent(html, 'description') || description;
       }

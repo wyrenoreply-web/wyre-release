@@ -222,13 +222,10 @@ export const wyreMutations = {
       const existing = await findProfileByUserId(authUser.id);
 
       if (existing) {
-        // Existing account signing in through the registration screen.
-        await dbProfiles.updateOne(
-          { _id: existing._id },
-          { $set: { pendingChallenge: false, challengeAttempts: 0, updatedAt: new Date() } }
-        );
-        const refreshed = await dbProfiles.requireOne({ _id: existing._id });
-        return { profile: serializeProfile(refreshed), existingAccount: true };
+        // Existing account: completeSignup must not alter the login challenge
+        // state. The username/phone challenge is resolved only by verifyUsername
+        // / verifyPhone.
+        return { profile: serializeProfile(existing), existingAccount: true };
       }
 
       const taken = await dbProfiles.findOne({ usernameLower: username.toLowerCase() });
