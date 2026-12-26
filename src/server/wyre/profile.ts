@@ -141,6 +141,66 @@ export async function areContacts(firstUserId: string, secondUserId: string) {
   return Boolean(await dbChats.findOne({ kind: 'direct', pairKey: [firstUserId, secondUserId].sort().join(':') }));
 }
 
+/** True when the two users already have any chat together: direct or a shared group. */
+export async function hasSharedChat(firstUserId: string, secondUserId: string) {
+  if (firstUserId === secondUserId) return true;
+  if (await areContacts(firstUserId, secondUserId)) return true;
+  const group = await dbChats.findOne({ kind: 'group', memberIds: { $all: [firstUserId, secondUserId] } });
+  return Boolean(group);
+}
+
+/**
+ * A successful exact-username lookup is remembered for a short while so the
+ * caller may start a chat, add that person to a group or call them. The cache
+ * is in-memory and per viewer; existing chats/contacts never need it.
+ */
+const EXACT_LOOKUP_TTL_MS = 30 * 60 * 1000;
+const exactLookups = new Map<string, Map<string, number>>();
+
+export function rememberExactUsernameLookup(viewerId: string, targetUserId: string) {
+  const now = Date.now();
+  let targets = exactLookups.get(viewerId);
+  if (!targets) {
+    targets = new Map();
+    exactLookups.set(viewerId, targets);
+  }
+  targets.set(targetUserId, now + EXACT_LOOKUP_TTL_MS);
+  if (exactLookups.size > 10_000) exactLookups.clear();
+}
+
+export function wasFoundByExactUsername(viewerId: string, targetUserId: string) {
+  const targets = exactLookups.get(viewerId);
+  if (!targets) return false;
+  const expiresAt = targets.get(targetUserId);
+  if (!expiresAt) return false;
+  if (expiresAt <= Date.now()) {
+    targets.delete(targetUserId);
+    return false;
+  }
+  return true;
+}
+
+/** Users the caller may interact with: existing chats/contacts or an exact username lookup. */
+export async function canReachUser(viewerId: string, targetUserId: string) {
+  if (viewerId === targetUserId) return true;
+  if (wasFoundByExactUsername(viewerId, targetUserId)) return true;
+  return hasSharedChat(viewerId, targetUserId);
+}
+
+/**
+ * Server-side gate for starting chats, inviting to groups, calling, opening
+ * profile cards and blocking: only existing chats/contacts, people found by
+ * their exact username, and official service accounts are reachable.
+ */
+export async function requireReachableUser(viewerId: string, targetUserId: string) {
+  if (await canReachUser(viewerId, targetUserId)) return;
+  const target = ObjectId.isValid(targetUserId)
+    ? await dbProfiles.findOne({ userId: new ObjectId(targetUserId) })
+    : null;
+  if (target?.isService) return;
+  throw new ValidationError('Пользователь не найден');
+}
+
 export async function privacyActionAllowed(targetUserId: string, actorUserId: string, action: PrivacyAction) {
   if (targetUserId === actorUserId) return true;
   const settings = await dbSettings.findOne({ userId: targetUserId });

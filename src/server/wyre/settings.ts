@@ -33,7 +33,7 @@ import {
   dbUserBlocks,
   type SettingsDocument,
 } from './db';
-import { findProfileByUserId, initialsFrom, nameSchema, phoneSetupPending, requireUser, requireVerifiedProfile, usernameSchema } from './profile';
+import { findProfileByUserId, initialsFrom, nameSchema, phoneSetupPending, requireReachableUser, requireUser, requireVerifiedProfile, usernameSchema } from './profile';
 import PDFDocument from 'pdfkit';
 
 export const defaultSettings = (userId: string): SettingsDocument => ({
@@ -314,6 +314,7 @@ export const settingsMutations = {
     const profile = await requireVerifiedProfile(user); const blockerId = profile.userId.toString();
     const { userId: blockedId } = z.object({ userId: z.string().refine(ObjectId.isValid) }).parse(args);
     if (blockedId === blockerId || !await dbProfiles.findOne({ userId: new ObjectId(blockedId) })) throw new ValidationError('Пользователь не найден');
+    await requireReachableUser(blockerId, blockedId);
     await dbUserBlocks.updateOne({ blockerId, blockedId }, { $setOnInsert: { blockerId, blockedId, createdAt: new Date() } }, { upsert: true });
     return { blocked: true };
   },

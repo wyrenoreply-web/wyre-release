@@ -1,13 +1,13 @@
 import z from 'zod';
 import { ObjectId } from '../core/database';
 import { env } from '../core/env';
-import { ValidationError } from '../core/errors';
+import { AppError, ValidationError } from '../core/errors';
 import { LiveData } from '../core/liveData';
 import { deleteStoredFile, getFileUrl, getUploadUrl, MAX_FILE_BYTES, storedFileExists } from '../core/storage';
 import type { UserInfo } from '../core/types';
 
 import { WYRE_AI_SERVICE_USER_ID, WYRE_SERVICE_USER_ID, dbCalls, dbCallSignals, dbChats, dbDrafts, dbMessageBookmarks, dbMessages, dbProfiles, dbReminders, dbScheduledMessages, dbSharedNotes, dbTopics, type ChatMemberState } from './db';
-import { avatarUrlOf, blockedUserIds, initialsFrom, paletteFor, privacyActionAllowed, requireContentAllowed, requireNotBlocked, requirePrivacyAction, requireVerifiedProfile, warningActive } from './profile';
+import { avatarUrlOf, blockedUserIds, canReachUser, initialsFrom, paletteFor, privacyActionAllowed, rememberExactUsernameLookup, requireContentAllowed, requireNotBlocked, requirePrivacyAction, requireReachableUser, requireVerifiedProfile, warningActive } from './profile';
 import { assessLinkRisk, semanticMessageIds, suggestContextReminder, suggestShortReplies, summarizeConversation, transcribeStoredAudio, translateText } from './ai';
 import { queueMessageNotifications } from './notifications';
 
@@ -20,6 +20,22 @@ const MIN_SCHEDULE_DELAY_MS = 60 * 60 * 1000;
 const MAX_SCHEDULE_DELAY_MS = 366 * 24 * 60 * 60 * 1000;
 const MAX_SELF_DESTRUCT_SECONDS = 7 * 24 * 60 * 60;
 const AUTO_DELETE_DAY_OPTIONS = [1, 7, 30, 90, 365] as const;
+
+/** People search is rate-limited per account so usernames cannot be enumerated. */
+const PEOPLE_SEARCH_WINDOW_MS = 60_000;
+const PEOPLE_SEARCH_LIMIT = 20;
+const peopleSearchStamps = new Map<string, number[]>();
+function enforcePeopleSearchRateLimit(userId: string) {
+  const now = Date.now();
+  const stamps = (peopleSearchStamps.get(userId) ?? []).filter((stamp) => now - stamp < PEOPLE_SEARCH_WINDOW_MS);
+  if (stamps.length >= PEOPLE_SEARCH_LIMIT) {
+    peopleSearchStamps.set(userId, stamps);
+    throw new AppError('Слишком частый поиск. Попробуйте немного позже', 429, 'RATE_LIMITED');
+  }
+  stamps.push(now);
+  peopleSearchStamps.set(userId, stamps);
+  if (peopleSearchStamps.size > 10_000) peopleSearchStamps.clear();
+}
 
 const MESSAGE_KINDS = ['text', 'sticker', 'voice', 'video', 'file', 'html', 'link', 'contact', 'location', 'poll', 'actions'] as const;
 
@@ -1092,47 +1108,51 @@ export const chatQueries = {
     });
   },
 
-  /** Directory search across Wyre profiles by name or @username. */
+  /**
+   * Exact username lookup only: the query must match the whole username
+   * (case-insensitive, optional leading @). Empty, partial, name, email and
+   * phone queries return nothing, and lookups are rate-limited per account.
+   */
   searchPeople: async (args: unknown, { user }: { user: UserInfo | null }) => {
     const profile = await requireVerifiedProfile(user);
     const viewerId = profile.userId.toString();
-    const { query } = z.object({ query: z.string().optional() }).parse(args ?? {});
+    const { query } = z.object({ query: z.string().max(64).optional() }).parse(args ?? {});
 
-    const trimmed = (query ?? '').trim().replace(/^@+/, '');
-    const phoneQuery = trimmed.replace(/\D/g, '');
-    const filter: Record<string, unknown> = { userId: { $ne: new ObjectId(viewerId) }, isDecoy: { $ne: true }, isService: { $ne: true } };
-    if (phoneQuery.length >= 10) {
-      filter.phone = phoneQuery.length === 11 && phoneQuery.startsWith('8') ? `7${phoneQuery.slice(1)}` : phoneQuery;
-    } else if (trimmed) {
-      const safe = trimmed.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-      filter.$or = [
-        { name: { $regex: safe, $options: 'i' } },
-        { usernameLower: { $regex: safe.toLowerCase() } },
-      ];
-    }
+    const raw = (query ?? '').trim().replace(/^@+/, '');
+    if (!raw) return [];
+    enforcePeopleSearchRateLimit(viewerId);
+    const normalized = raw.toLowerCase();
+    if (!/^[a-z0-9_]{3,32}$/.test(normalized)) return [];
 
-    const [people, blocked] = await Promise.all([dbProfiles.fetch(filter, { sort: { lastSeenAt: -1 }, limit: 80 }), blockedUserIds(viewerId)]);
-    const visiblePeople = [];
-    for (const person of people.filter((entry) => !blocked.has(entry.userId.toString()))) {
-      if (phoneQuery.length < 10 || await privacyActionAllowed(person.userId.toString(), viewerId, 'find')) visiblePeople.push(person);
-    }
-    return Promise.all(visiblePeople.slice(0, 40).map(async (person) => {
-      const visible = presenceAllowed(person, viewerId, false);
-      const presence = visible ? presenceOf(person, undefined) : ('offline' as const);
-      return {
-        userId: person.userId.toString(),
-        name: person.name,
-        username: person.username,
-        initials: person.initials,
-        avatarUrl: await avatarUrlOf(person),
-        colors: [person.colors[0], person.colors[1]] as [string, string],
-        badge: person.badge ?? undefined,
-        online: presence === 'online',
-        status: visible ? statusTextOf(presence, person) : 'статус скрыт',
-        warnings: publicWarnings(person),
-        phone: await privacyActionAllowed(person.userId.toString(), viewerId, 'phone') ? person.phone : null,
-      };
-    }));
+    const person = await dbProfiles.findOne({
+      usernameLower: normalized,
+      userId: { $ne: new ObjectId(viewerId) },
+      isDecoy: { $ne: true },
+      isService: { $ne: true },
+    });
+    if (!person) return [];
+    const personId = person.userId.toString();
+    if ((await blockedUserIds(viewerId)).has(personId)) return [];
+
+    // Remember the exact lookup so the caller may open a chat, add this person
+    // to a group or call them (requireReachableUser / canReachUser).
+    rememberExactUsernameLookup(viewerId, personId);
+
+    const visible = presenceAllowed(person, viewerId, false);
+    const presence = visible ? presenceOf(person, undefined) : ('offline' as const);
+    return [{
+      userId: personId,
+      name: person.name,
+      username: person.username,
+      initials: person.initials,
+      avatarUrl: await avatarUrlOf(person),
+      colors: [person.colors[0], person.colors[1]] as [string, string],
+      badge: person.badge ?? undefined,
+      online: presence === 'online',
+      status: visible ? statusTextOf(presence, person) : 'статус скрыт',
+      warnings: publicWarnings(person),
+      phone: await privacyActionAllowed(personId, viewerId, 'phone') ? person.phone : null,
+    }];
   },
   /**
    * Public profile card shown when a user is tapped anywhere in the app.
@@ -1161,9 +1181,10 @@ export const chatQueries = {
         isSelf: true,
       };
     }
-    await requireNotBlocked(viewerId, userId);
     const person = await dbProfiles.findOne({ userId: new ObjectId(userId), isDecoy: { $ne: true } });
     if (!person) throw new ValidationError('Пользователь не найден');
+    if (!person.isService && !(await canReachUser(viewerId, userId))) throw new ValidationError('Пользователь не найден');
+    await requireNotBlocked(viewerId, userId);
     const visible = presenceAllowed(person, viewerId, false);
     const presence = visible ? presenceOf(person, undefined) : ('offline' as const);
     return {
@@ -1342,7 +1363,12 @@ export const chatMutations = {
     if (addIds.some((id) => !ObjectId.isValid(id))) throw new ValidationError('Пользователь не найден');
     const found = await dbProfiles.fetch({ userId: { $in: addIds.map((id) => new ObjectId(id)) } });
     if (found.length !== addIds.length) throw new ValidationError('Пользователь не найден');
-    for (const userId of addIds) await requirePrivacyAction(userId, viewerId, 'invite');
+    const foundById = new Map(found.map((entry) => [entry.userId.toString(), entry]));
+    for (const userId of addIds) {
+      const target = foundById.get(userId);
+      if (!target?.isService) await requireReachableUser(viewerId, userId);
+      await requirePrivacyAction(userId, viewerId, 'invite');
+    }
     const now = new Date();
     // `$push`/`$addToSet` keep concurrent member changes from being lost.
     await dbChats.updateOne({ _id: chat._id }, {
@@ -1533,6 +1559,8 @@ export const chatMutations = {
       await updateMemberState(existing, viewerId, { hiddenAt: null });
       return { chatId: existing._id.toString() };
     }
+    // New chats only with existing contacts or someone found by exact username.
+    if (!peer.isService) await requireReachableUser(viewerId, peerId);
     await requirePrivacyAction(peerId, viewerId, 'invite');
 
     const now = new Date();
@@ -1622,7 +1650,12 @@ export const chatMutations = {
 
     const foundProfiles = await dbProfiles.fetch({ userId: { $in: uniqueMemberIds.map((id) => new ObjectId(id)) } });
     if (foundProfiles.length !== uniqueMemberIds.length) throw new ValidationError('Пользователь не найден');
-    for (const userId of uniqueMemberIds) await requirePrivacyAction(userId, viewerId, 'invite');
+    const foundById = new Map(foundProfiles.map((entry) => [entry.userId.toString(), entry]));
+    for (const userId of uniqueMemberIds) {
+      const target = foundById.get(userId);
+      if (!target?.isService) await requireReachableUser(viewerId, userId);
+      await requirePrivacyAction(userId, viewerId, 'invite');
+    }
 
     const allMemberIds = [viewerId, ...uniqueMemberIds];
     const now = new Date();
@@ -1718,6 +1751,7 @@ export const chatMutations = {
       if (!ObjectId.isValid(contact.userId)) throw new ValidationError('Контакт не найден');
       const contactProfile = await dbProfiles.findOne({ userId: new ObjectId(contact.userId) });
       if (!contactProfile) throw new ValidationError('Контакт не найден');
+      if (contact.userId !== viewerId && !contactProfile.isService) await requireReachableUser(viewerId, contact.userId);
       storedText = JSON.stringify({ userId: contact.userId, name: contactProfile.name, username: contactProfile.username });
     }
     if (requestFolderTransfer && (chat.kind !== 'direct' || !filePath || kind !== 'file')) throw new ValidationError('Передача в папку доступна только для файла в личном чате');
